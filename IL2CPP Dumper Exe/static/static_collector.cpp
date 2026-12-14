@@ -190,21 +190,53 @@ size_t CaptureNativeBody(const uint8_t* base, size_t available, size_t maxBytes,
 
 int64_t ReadEnumDefault(const Metadata& meta, const Il2CppBinary& bin, const FieldDefaultValue& dv) {
     if (dv.dataIndex < 0) return 0;
+    // Default-value blobs live in global-metadata.dat, not in the PE.
+    const std::vector<uint8_t>& md = meta.stream.data;
     const size_t off = static_cast<size_t>(meta.defaultValueDataOffset) + static_cast<size_t>(dv.dataIndex);
-    if (off + 8 > bin.data.size()) return 0;
-    // Prefer type name; fall back to 4-byte int
-    std::string ty = bin.GetTypeName(dv.typeIndex, meta);
-    int64_t v = 0;
-    if (ty == "System.Byte" || ty == "System.SByte" || ty == "System.Boolean") {
-        v = static_cast<int8_t>(bin.data[off]);
-    } else if (ty == "System.Int16" || ty == "System.UInt16" || ty == "System.Char") {
-        int16_t x; std::memcpy(&x, bin.data.data() + off, 2); v = x;
-    } else if (ty == "System.Int64" || ty == "System.UInt64") {
-        std::memcpy(&v, bin.data.data() + off, 8);
-    } else {
-        int32_t x; std::memcpy(&x, bin.data.data() + off, 4); v = x;
+    if (off >= md.size()) return 0;
+    const uint8_t* p = md.data() + off;
+    const size_t avail = md.size() - off;
+
+    const std::string ty = bin.GetTypeName(dv.typeIndex, meta);
+
+    auto raw = [&](size_t n, uint64_t& out) -> bool {
+        if (avail < n) return false;
+        out = 0;
+        std::memcpy(&out, p, n); // little-endian host
+        return true;
+    };
+
+    uint64_t u = 0;
+    if (ty == "System.Byte" || ty == "System.Boolean") {
+        return raw(1, u) ? static_cast<int64_t>(static_cast<uint8_t>(u)) : 0;
     }
-    return v;
+    if (ty == "System.SByte") {
+        return raw(1, u) ? static_cast<int64_t>(static_cast<int8_t>(u)) : 0;
+    }
+    if (ty == "System.UInt16" || ty == "System.Char") {
+        return raw(2, u) ? static_cast<int64_t>(static_cast<uint16_t>(u)) : 0;
+    }
+    if (ty == "System.Int16") {
+        return raw(2, u) ? static_cast<int64_t>(static_cast<int16_t>(u)) : 0;
+    }
+    if (ty == "System.Int64") {
+        return raw(8, u) ? static_cast<int64_t>(u) : 0;
+    }
+    if (ty == "System.UInt64") {
+        return raw(8, u) ? static_cast<int64_t>(u) : 0; // wraps for values > INT64_MAX
+    }
+    const bool isUInt32 = (ty == "System.UInt32");
+    if (meta.version >= 29.0) {
+        // Metadata v29+ stores 32-bit integers in the compressed encoding.
+        uint32_t enc = 0;
+        size_t used = 0;
+        if (!BinaryStream::DecodeCompressedUInt32(p, avail, enc, used)) return 0;
+        if (isUInt32) return static_cast<int64_t>(enc);
+        return static_cast<int64_t>(BinaryStream::DecodeCompressedInt32Value(enc));
+    }
+    if (!raw(4, u)) return 0;
+    if (isUInt32) return static_cast<int64_t>(static_cast<uint32_t>(u));
+    return static_cast<int64_t>(static_cast<int32_t>(u));
 }
 
 void AnnotateProperties(DumpClass& cls) {
@@ -439,6 +471,13 @@ bool Collect(const std::string& assembly_path,
         say("[*] loading metadata: " + metadata_path);
         Metadata meta(ReadFileBytes(metadata_path));
         say("[+] metadata version " + std::to_string(meta.version));
+        if (meta.version > 38.0) {
+            // Verified against a real v39 game: tables are misparsed (garbage image/type ranges,
+            // multi-GB allocations). Fail fast instead of producing a broken dump.
+            error_out = "metadata v" + std::to_string(static_cast<int>(meta.version)) +
+                        " is not supported by the static dumper yet - use the runtime DLL instead";
+            return false;
+        }
         say("[*] types=" + std::to_string(meta.typeDefs.size()) +
             " methods=" + std::to_string(meta.methodDefs.size()) +
             " images=" + std::to_string(meta.images.size()));
@@ -483,6 +522,13 @@ bool Collect(const std::string& assembly_path,
             const std::string imageName = meta.GetString(img.nameIndex);
             if (!dump_config::ImageAllowed(cfg, imageName)) continue;
 
+            const int64_t typeEnd = static_cast<int64_t>(img.typeStart) + static_cast<int64_t>(img.typeCount);
+            if (img.typeStart < 0 || typeEnd > static_cast<int64_t>(meta.typeDefs.size())) {
+                say("[!] image " + imageName + " has an invalid type range (start=" +
+                    std::to_string(img.typeStart) + ", count=" + std::to_string(img.typeCount) +
+                    ") - skipped (metadata layout probably unsupported)");
+                continue;
+            }
             say("[*] image " + imageName + " (" + std::to_string(img.typeCount) + " types)");
             DumpImage di;
             di.name = imageName;

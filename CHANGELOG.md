@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Fixed
+- **Enum values (static)** — default values were read from the PE instead of `global-metadata.dat`; now read from metadata with correct signedness and v29+ compressed ints.
+- **String literals (static, classic metadata)** — literal data offset was never set (shadowed variable), so `Strings.json` was garbage.
+- **Inflated generic names** — `GENERICINST` now resolves its definition (`List<System.String>`, `Func<System.Double, System.Double>`) and no longer copies the whole PE per lookup.
+- **Address mapping** — `MapVATR` no longer returns file offsets for zero-filled section tails; unmapped pointers are rejected instead of reading the PE header.
+- **Allocation guards** — table counts are bounds-checked against file size; metadata sections are validated up front; bad image ranges are skipped.
+- **Metadata v39** — static dump now fails fast with a clear message instead of allocating GBs (use the runtime DLL).
+- **CLI** — a non-existent `output-dir` argument is created instead of silently ignored.
+
+### Added
+- CLI flags `--bodies`, `--unity`, `--log <file>`; usage shows the real exe name.
+- HTTP timeouts for the update check / download.
+
 ## [v1.5.0] - 2026-11-15
 
 ### Added

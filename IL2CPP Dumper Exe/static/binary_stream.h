@@ -65,21 +65,62 @@ public:
     }
 
     // IL2CPP compressed unsigned int (Unity BinaryReaderExtensions encoding).
-    // 1-byte: 0xxxxxxx
-    // 2-byte: 10xxxxxx xxxxxxxx
-    // 5-byte: 110xxxxx + 4 payload bytes (leading byte is a marker only)
+    //   0xxxxxxx                     1 byte
+    //   10xxxxxx xxxxxxxx            2 bytes
+    //   110xxxxx + 3 bytes (BE)      4 bytes (first byte carries the high bits)
+    //   0xF0 + raw uint32 (LE)       5 bytes
+    //   0xFE / 0xFF                  special values (UInt32.Max - 1 / UInt32.Max)
+    // Returns false when the buffer is too short. `used` is bytes consumed.
+    static bool DecodeCompressedUInt32(const uint8_t* p, size_t avail, uint32_t& out, size_t& used) {
+        out = 0;
+        used = 0;
+        if (!p || avail == 0) return false;
+        const uint32_t b = p[0];
+        if ((b & 0x80u) == 0) { out = b; used = 1; return true; }
+        if ((b & 0xC0u) == 0x80u) {
+            if (avail < 2) return false;
+            out = ((b & ~0x80u) << 8) | static_cast<uint32_t>(p[1]);
+            used = 2;
+            return true;
+        }
+        if ((b & 0xE0u) == 0xC0u) {
+            if (avail < 4) return false;
+            out = ((b & ~0xC0u) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+                  (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+            used = 4;
+            return true;
+        }
+        if (b == 0xF0u) {
+            if (avail < 5) return false;
+            out = static_cast<uint32_t>(p[1]) | (static_cast<uint32_t>(p[2]) << 8) |
+                  (static_cast<uint32_t>(p[3]) << 16) | (static_cast<uint32_t>(p[4]) << 24);
+            used = 5;
+            return true;
+        }
+        if (b == 0xFEu) { out = 0xFFFFFFFEu; used = 1; return true; }
+        if (b == 0xFFu) { out = 0xFFFFFFFFu; used = 1; return true; }
+        return false;
+    }
+
+    static int32_t DecodeCompressedInt32Value(uint32_t encoded) {
+        if (encoded == 0xFFFFFFFFu) return INT32_MIN;
+        const uint32_t unsignedValue = encoded >> 1;
+        if (encoded & 1u) return -static_cast<int32_t>(unsignedValue) - 1;
+        return static_cast<int32_t>(unsignedValue);
+    }
+
     uint32_t ReadCompressedUInt32() {
-        uint8_t b = ReadU8();
-        if ((b & 0x80) == 0) return b;
-        if ((b & 0xC0) == 0x80) return ((b & ~0x80u) << 8) | ReadU8();
-        return (ReadU8() << 24) | (ReadU8() << 16) | (ReadU8() << 8) | ReadU8();
+        if (Position >= data.size()) throw std::runtime_error("read past end");
+        uint32_t v = 0;
+        size_t used = 0;
+        if (!DecodeCompressedUInt32(data.data() + Position, data.size() - Position, v, used))
+            throw std::runtime_error("bad compressed integer");
+        Position += used;
+        return v;
     }
 
     int32_t ReadCompressedInt32() {
-        uint32_t encoded = ReadCompressedUInt32();
-        uint32_t unsignedValue = encoded >> 1;
-        if (encoded & 1) return -(static_cast<int32_t>(unsignedValue) + 1);
-        return static_cast<int32_t>(unsignedValue);
+        return DecodeCompressedInt32Value(ReadCompressedUInt32());
     }
 
     bool InRange(size_t off, size_t n) const {

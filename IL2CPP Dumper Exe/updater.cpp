@@ -113,6 +113,9 @@ bool HttpGet(const std::wstring& host, INTERNET_PORT port, const std::wstring& p
         return false;
     }
 
+    // resolve, connect, send, receive (ms) - avoid hanging forever on a dead connection
+    WinHttpSetTimeouts(request, 10000, 15000, 30000, 60000);
+
     DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
 

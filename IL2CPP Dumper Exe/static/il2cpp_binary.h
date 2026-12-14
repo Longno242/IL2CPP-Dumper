@@ -2,8 +2,10 @@
 #include "binary_stream.h"
 #include "metadata.h"
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace static_dump {
@@ -47,6 +49,10 @@ public:
     std::vector<uint64_t> fieldOffsetPointers; // >21: per-type pointer
     std::vector<uint32_t> fieldOffsetsFlat;    // <=21
     bool fieldOffsetsArePointers = true;
+
+    // Lookup caches built in InitRegistrations (avoid O(N) scans per type name).
+    std::unordered_map<int32_t, int32_t> byvalToTypeDef;              // Il2CppType index -> typeDef index
+    std::map<std::pair<uint64_t, uint32_t>, int32_t> typeIndexByKey;  // (datapoint, bits) -> Il2CppType index
 
     explicit Il2CppBinary(std::vector<uint8_t> buf);
 

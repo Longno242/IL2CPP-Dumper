@@ -174,8 +174,12 @@ uint64_t Il2CppBinary::MapVATR(uint64_t absAddr) const {
     if (absAddr < ImageBase) return 0;
     const uint64_t rva = absAddr - ImageBase;
     for (const auto& s : sections) {
-        if (rva >= s.VirtualAddress && rva < s.VirtualAddress + std::max(s.VirtualSize, s.SizeOfRawData)) {
-            return (rva - s.VirtualAddress) + s.PointerToRawData;
+        if (rva >= s.VirtualAddress && rva < static_cast<uint64_t>(s.VirtualAddress) + std::max(s.VirtualSize, s.SizeOfRawData)) {
+            const uint64_t delta = rva - s.VirtualAddress;
+            // Zero-filled tail (virtual size > raw size) has no file backing.
+            if (s.PointerToRawData == 0 || delta >= s.SizeOfRawData) return 0;
+            const uint64_t off = delta + s.PointerToRawData;
+            return off < data.size() ? off : 0;
         }
     }
     return 0;
@@ -597,62 +601,96 @@ bool Il2CppBinary::InitRegistrations(uint64_t codeRegistration, uint64_t metadat
 
     MetaReg mr = ReadMetadataRegistration(metadataRegistration);
 
+    // A table of `count` elements of `elemSize` bytes cannot be larger than the file itself.
+    auto saneCount = [&](uint64_t count, uint64_t elemSize) {
+        return count <= data.size() / (elemSize ? elemSize : 1);
+    };
+    const uint64_t ptrSize = PointerSize();
+
     methodPointers.clear();
     moduleMethodPointers.clear();
     if (Version <= 24.1) {
         const auto off = MapVATR(cr.methodPointers);
-        Position = static_cast<size_t>(off);
-        methodPointers.resize(static_cast<size_t>(cr.methodPointersCount));
-        for (auto& p : methodPointers) p = ReadUIntPtr();
-    } else if (cr.codeGenModules && cr.codeGenModulesCount) {
+        if (off && saneCount(cr.methodPointersCount, ptrSize)) {
+            Position = static_cast<size_t>(off);
+            methodPointers.resize(static_cast<size_t>(cr.methodPointersCount));
+            for (auto& p : methodPointers) p = ReadUIntPtr();
+        }
+    } else if (cr.codeGenModules && cr.codeGenModulesCount &&
+               saneCount(cr.codeGenModulesCount, ptrSize)) {
         const auto modsOff = MapVATR(cr.codeGenModules);
-        Position = static_cast<size_t>(modsOff);
-        std::vector<uint64_t> modPtrs(static_cast<size_t>(cr.codeGenModulesCount));
-        for (auto& p : modPtrs) p = ReadUIntPtr();
-        for (uint64_t mp : modPtrs) {
-            Position = static_cast<size_t>(MapVATR(mp));
-            const uint64_t moduleNamePtr = ReadUIntPtr();
-            const int64_t methodPointerCount = ReadIntPtr();
-            const uint64_t methodPointersPtr = ReadUIntPtr();
-            // skip adjustor/invoker/etc. ÔÇö only need name + pointers
-            std::string moduleName = ReadStringToNull(static_cast<size_t>(MapVATR(moduleNamePtr)));
-            std::vector<uint64_t> ptrs;
-            if (methodPointerCount > 0 && methodPointersPtr) {
-                try {
-                    Position = static_cast<size_t>(MapVATR(methodPointersPtr));
-                    ptrs.resize(static_cast<size_t>(methodPointerCount));
-                    for (auto& p : ptrs) p = ReadUIntPtr();
-                } catch (...) {
-                    ptrs.assign(static_cast<size_t>(methodPointerCount), 0);
+        if (modsOff) {
+            Position = static_cast<size_t>(modsOff);
+            std::vector<uint64_t> modPtrs(static_cast<size_t>(cr.codeGenModulesCount));
+            for (auto& p : modPtrs) p = ReadUIntPtr();
+            for (uint64_t mp : modPtrs) {
+                const uint64_t modOff = MapVATR(mp);
+                if (!modOff) continue;
+                Position = static_cast<size_t>(modOff);
+                const uint64_t moduleNamePtr = ReadUIntPtr();
+                const int64_t methodPointerCount = ReadIntPtr();
+                const uint64_t methodPointersPtr = ReadUIntPtr();
+                const uint64_t nameOff = MapVATR(moduleNamePtr);
+                if (!nameOff) continue;
+                // skip adjustor/invoker/etc. - only need name + pointers
+                std::string moduleName = ReadStringToNull(static_cast<size_t>(nameOff));
+                std::vector<uint64_t> ptrs;
+                if (methodPointerCount > 0 && methodPointersPtr &&
+                    saneCount(static_cast<uint64_t>(methodPointerCount), ptrSize)) {
+                    const uint64_t mpOff = MapVATR(methodPointersPtr);
+                    if (mpOff) {
+                        try {
+                            Position = static_cast<size_t>(mpOff);
+                            ptrs.resize(static_cast<size_t>(methodPointerCount));
+                            for (auto& p : ptrs) p = ReadUIntPtr();
+                        } catch (const std::exception&) {
+                            ptrs.assign(static_cast<size_t>(methodPointerCount), 0);
+                        }
+                    }
                 }
+                moduleMethodPointers.emplace(std::move(moduleName), std::move(ptrs));
             }
-            moduleMethodPointers.emplace(std::move(moduleName), std::move(ptrs));
         }
     }
 
     types.clear();
-    if (mr.types && mr.typesCount > 0) {
-        Position = static_cast<size_t>(MapVATR(mr.types));
-        std::vector<uint64_t> typePtrs(static_cast<size_t>(mr.typesCount));
-        for (auto& p : typePtrs) p = ReadUIntPtr();
-        types.reserve(typePtrs.size());
-        for (uint64_t tp : typePtrs) {
-            types.push_back(ReadTypeAt(MapVATR(tp)));
+    typeIndexByKey.clear();
+    byvalToTypeDef.clear();
+    if (mr.types && mr.typesCount > 0 && saneCount(static_cast<uint64_t>(mr.typesCount), ptrSize)) {
+        const uint64_t typesOff = MapVATR(mr.types);
+        if (typesOff) {
+            Position = static_cast<size_t>(typesOff);
+            std::vector<uint64_t> typePtrs(static_cast<size_t>(mr.typesCount));
+            for (auto& p : typePtrs) p = ReadUIntPtr();
+            types.reserve(typePtrs.size());
+            for (uint64_t tp : typePtrs) {
+                types.push_back(ReadTypeAt(MapVATR(tp)));
+            }
+            for (size_t i = 0; i < types.size(); ++i) {
+                typeIndexByKey.emplace(std::make_pair(types[i].datapoint, types[i].bits),
+                                       static_cast<int32_t>(i));
+            }
         }
+    }
+    for (size_t i = 0; i < meta.typeDefs.size(); ++i) {
+        byvalToTypeDef.emplace(meta.typeDefs[i].byvalTypeIndex, static_cast<int32_t>(i));
     }
 
     fieldOffsetsFlat.clear();
     fieldOffsetPointers.clear();
     fieldOffsetsArePointers = Version > 21.0;
     if (mr.fieldOffsets && mr.fieldOffsetsCount > 0) {
-        if (!fieldOffsetsArePointers) {
-            Position = static_cast<size_t>(MapVATR(mr.fieldOffsets));
-            fieldOffsetsFlat.resize(static_cast<size_t>(mr.fieldOffsetsCount));
-            for (auto& v : fieldOffsetsFlat) v = ReadU32();
-        } else {
-            Position = static_cast<size_t>(MapVATR(mr.fieldOffsets));
-            fieldOffsetPointers.resize(static_cast<size_t>(mr.fieldOffsetsCount));
-            for (auto& p : fieldOffsetPointers) p = ReadUIntPtr();
+        const uint64_t elem = fieldOffsetsArePointers ? ptrSize : 4;
+        const uint64_t foOff = MapVATR(mr.fieldOffsets);
+        if (foOff && saneCount(static_cast<uint64_t>(mr.fieldOffsetsCount), elem)) {
+            Position = static_cast<size_t>(foOff);
+            if (!fieldOffsetsArePointers) {
+                fieldOffsetsFlat.resize(static_cast<size_t>(mr.fieldOffsetsCount));
+                for (auto& v : fieldOffsetsFlat) v = ReadU32();
+            } else {
+                fieldOffsetPointers.resize(static_cast<size_t>(mr.fieldOffsetsCount));
+                for (auto& p : fieldOffsetPointers) p = ReadUIntPtr();
+            }
         }
     }
 
@@ -662,7 +700,8 @@ bool Il2CppBinary::InitRegistrations(uint64_t codeRegistration, uint64_t metadat
 
 Il2CppTypeData Il2CppBinary::ReadTypeAt(uint64_t fileOff) const {
     Il2CppTypeData t;
-    if (fileOff + 12 > data.size()) return t;
+    if (fileOff == 0) return t; // unmapped pointer
+    if (fileOff + (Is32Bit ? 8u : 12u) > data.size()) return t;
     if (Is32Bit) {
         uint32_t dp;
         std::memcpy(&dp, data.data() + fileOff, 4);
@@ -713,7 +752,9 @@ int32_t Il2CppBinary::GetFieldOffset(int typeDefIndex, int fieldIndexInType, con
     const uint64_t ptr = fieldOffsetPointers[static_cast<size_t>(typeDefIndex)];
     if (!ptr) return -1;
     const uint64_t off = MapVATR(ptr);
-    if (off + static_cast<uint64_t>((fieldIndexInType + 1) * 4) > data.size()) return -1;
+    if (off == 0) return -1;
+    if (fieldIndexInType < 0) return -1;
+    if (off + static_cast<uint64_t>(fieldIndexInType + 1) * 4 > data.size()) return -1;
     int32_t value = 0;
     std::memcpy(&value, data.data() + off + static_cast<size_t>(fieldIndexInType) * 4, 4);
     return value;
@@ -758,11 +799,11 @@ std::string Il2CppBinary::GetTypeName(int32_t typeIndex, const Metadata& meta, i
             };
             const int64_t idx = static_cast<int64_t>(t.datapoint);
             if (Version >= 27.0) {
-                // runtime typeHandle — fall back to byval match
-                for (size_t i = 0; i < meta.typeDefs.size(); ++i) {
-                    if (meta.typeDefs[i].byvalTypeIndex == typeIndex) {
-                        return wrapByref(nameFromTd(meta.typeDefs[i]));
-                    }
+                // runtime typeHandle - resolve through the byval type index map
+                auto it = byvalToTypeDef.find(typeIndex);
+                if (it != byvalToTypeDef.end() &&
+                    it->second >= 0 && it->second < static_cast<int32_t>(meta.typeDefs.size())) {
+                    return wrapByref(nameFromTd(meta.typeDefs[static_cast<size_t>(it->second)]));
                 }
                 return wrapByref("TypeHandle");
             }
@@ -773,92 +814,103 @@ std::string Il2CppBinary::GetTypeName(int32_t typeIndex, const Metadata& meta, i
         }
         case IL2CPP_TYPE_SZARRAY: {
             // datapoint -> Il2CppType*
-            try {
-                auto inner = ReadTypeAt(MapVATR(t.datapoint));
-                // Find index by scanning ÔÇö approximate via recursive name using temporary
-                // Use type pointer match
-                for (int32_t i = 0; i < static_cast<int32_t>(types.size()); ++i) {
-                    if (types[static_cast<size_t>(i)].datapoint == inner.datapoint &&
-                        types[static_cast<size_t>(i)].bits == inner.bits) {
-                        return wrapByref(GetTypeName(i, meta, depth + 1) + "[]");
-                    }
-                }
-                return wrapByref("Array");
-            } catch (...) {
-                return wrapByref("Array");
+            const uint64_t innerOff = MapVATR(t.datapoint);
+            if (!innerOff) return wrapByref("Array");
+            const auto inner = ReadTypeAt(innerOff);
+            auto it = typeIndexByKey.find(std::make_pair(inner.datapoint, inner.bits));
+            if (it != typeIndexByKey.end()) {
+                return wrapByref(GetTypeName(it->second, meta, depth + 1) + "[]");
             }
+            return wrapByref("Array");
         }
         case IL2CPP_TYPE_PTR:
             return wrapByref("Ptr");
         case IL2CPP_TYPE_GENERICINST: {
             // datapoint -> Il2CppGenericClass { type/def, context { class_inst*, method_inst* } }
-            try {
-                const uint64_t gcFile = MapVATR(t.datapoint);
-                if (!gcFile || gcFile >= data.size()) return wrapByref("GenericInst");
-
-                BinaryStream local(data);
-                local.Is32Bit = Is32Bit;
-                local.Version = Version;
-                local.Seek(static_cast<size_t>(gcFile));
-
-                // Skip type / typeDefinitionIndex field (ptr or index depending on version).
-                if (Version >= 27.0) {
-                    local.ReadUIntPtr(); // Il2CppType* / handle
+            // Read straight from the PE buffer (no copies of the whole image).
+            const size_t ps = PointerSize();
+            auto readU32At = [&](uint64_t off, uint32_t& out) -> bool {
+                if (off == 0 || off + 4 > data.size()) return false;
+                std::memcpy(&out, data.data() + off, 4);
+                return true;
+            };
+            auto readPtrAt = [&](uint64_t off, uint64_t& out) -> bool {
+                if (off == 0 || off + ps > data.size()) return false;
+                if (Is32Bit) {
+                    uint32_t v = 0;
+                    std::memcpy(&v, data.data() + off, 4);
+                    out = v;
                 } else {
-                    local.ReadI32(); // typeDefinitionIndex
-                    if (!Is32Bit) local.ReadI32(); // padding on x64 older layouts varies; best-effort
+                    std::memcpy(&out, data.data() + off, 8);
                 }
-                const uint64_t classInstPtr = local.ReadUIntPtr();
-                if (!classInstPtr) return wrapByref("GenericInst");
+                return true;
+            };
 
-                const uint64_t instFile = MapVATR(classInstPtr);
-                if (!instFile || instFile + 8 > data.size()) return wrapByref("GenericInst");
-                local.Seek(static_cast<size_t>(instFile));
-                const uint32_t argc = local.ReadU32();
-                if (Is32Bit) { /* align */ }
-                else { local.ReadU32(); } // padding before pointer on x64
-                const uint64_t argvPtr = local.ReadUIntPtr();
-                if (!argvPtr || argc == 0 || argc > 32) return wrapByref("GenericInst");
+            const uint64_t gcFile = MapVATR(t.datapoint);
+            if (!gcFile) return wrapByref("GenericInst");
 
-                // Resolve definition name via byval type match when possible.
-                std::string defName = "Generic";
-                for (size_t i = 0; i < meta.typeDefs.size(); ++i) {
-                    if (meta.typeDefs[i].byvalTypeIndex == typeIndex) {
-                        defName = meta.GetString(meta.typeDefs[i].nameIndex);
-                        const size_t tick = defName.find('`');
-                        if (tick != std::string::npos) defName = defName.substr(0, tick);
-                        const std::string ns = meta.GetString(meta.typeDefs[i].namespaceIndex);
-                        if (!ns.empty()) defName = ns + "." + defName;
-                        break;
-                    }
+            // Il2CppGenericClass { type | typeDefinitionIndex, context { class_inst*, method_inst* } }
+            int32_t defTypeDef = -1;
+            uint64_t classInstAt = 0;
+            if (Version >= 27.0) {
+                uint64_t typePtr = 0;
+                if (!readPtrAt(gcFile, typePtr) || !typePtr) return wrapByref("GenericInst");
+                const auto defType = ReadTypeAt(MapVATR(typePtr));
+                auto k = typeIndexByKey.find(std::make_pair(defType.datapoint, defType.bits));
+                if (k != typeIndexByKey.end()) {
+                    auto d = byvalToTypeDef.find(k->second);
+                    if (d != byvalToTypeDef.end()) defTypeDef = d->second;
                 }
+                classInstAt = gcFile + ps;
+            } else {
+                uint32_t idx = 0;
+                if (!readU32At(gcFile, idx)) return wrapByref("GenericInst");
+                defTypeDef = static_cast<int32_t>(idx);
+                // x64 pads the 4-byte index up to pointer alignment.
+                classInstAt = gcFile + (Is32Bit ? 4u : 8u);
+            }
 
-                const uint64_t argvFile = MapVATR(argvPtr);
-                if (!argvFile) return wrapByref(defName + "<>");
-                std::ostringstream os;
-                os << defName << '<';
-                for (uint32_t i = 0; i < argc; ++i) {
-                    if (i) os << ", ";
-                    local.Seek(static_cast<size_t>(argvFile + static_cast<uint64_t>(i) * PointerSize()));
-                    const uint64_t typePtr = local.ReadUIntPtr();
-                    if (!typePtr) { os << "?"; continue; }
-                    const auto inner = ReadTypeAt(MapVATR(typePtr));
-                    // Match against loaded types array
-                    std::string argName = "?";
-                    for (int32_t ti = 0; ti < static_cast<int32_t>(types.size()); ++ti) {
-                        if (types[static_cast<size_t>(ti)].datapoint == inner.datapoint &&
-                            types[static_cast<size_t>(ti)].bits == inner.bits) {
-                            argName = GetTypeName(ti, meta, depth + 1);
-                            break;
-                        }
-                    }
-                    os << argName;
-                }
-                os << '>';
-                return wrapByref(os.str());
-            } catch (...) {
+            uint64_t classInstPtr = 0;
+            if (!readPtrAt(classInstAt, classInstPtr) || !classInstPtr) return wrapByref("GenericInst");
+
+            // Il2CppGenericInst { uint32 type_argc; (pad on x64) Il2CppType** type_argv }
+            const uint64_t instFile = MapVATR(classInstPtr);
+            uint32_t argc = 0;
+            uint64_t argvPtr = 0;
+            if (!readU32At(instFile, argc) ||
+                !readPtrAt(instFile + (Is32Bit ? 4u : 8u), argvPtr) ||
+                !argvPtr || argc == 0 || argc > 32) {
                 return wrapByref("GenericInst");
             }
+
+            // Definition name from the generic class' own type definition.
+            std::string defName = "Generic";
+            if (defTypeDef >= 0 && defTypeDef < static_cast<int32_t>(meta.typeDefs.size())) {
+                const auto& td = meta.typeDefs[static_cast<size_t>(defTypeDef)];
+                defName = meta.GetString(td.nameIndex);
+                const size_t tick = defName.find('`');
+                if (tick != std::string::npos) defName = defName.substr(0, tick);
+                const std::string ns = meta.GetString(td.namespaceIndex);
+                if (!ns.empty()) defName = ns + "." + defName;
+            }
+
+            const uint64_t argvFile = MapVATR(argvPtr);
+            if (!argvFile) return wrapByref(defName + "<>");
+            std::ostringstream os;
+            os << defName << '<';
+            for (uint32_t i = 0; i < argc; ++i) {
+                if (i) os << ", ";
+                uint64_t typePtr = 0;
+                if (!readPtrAt(argvFile + static_cast<uint64_t>(i) * ps, typePtr) || !typePtr) {
+                    os << "?";
+                    continue;
+                }
+                const auto inner = ReadTypeAt(MapVATR(typePtr));
+                auto it = typeIndexByKey.find(std::make_pair(inner.datapoint, inner.bits));
+                os << (it != typeIndexByKey.end() ? GetTypeName(it->second, meta, depth + 1) : std::string("?"));
+            }
+            os << '>';
+            return wrapByref(os.str());
         }
         case IL2CPP_TYPE_VAR:
         case IL2CPP_TYPE_MVAR: {

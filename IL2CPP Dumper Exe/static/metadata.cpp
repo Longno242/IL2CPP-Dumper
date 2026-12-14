@@ -78,7 +78,14 @@ void LoadGenericTables(Metadata& meta, uint32_t containersOff, int32_t container
     constexpr int kContainerStride = 16; // 4x int32
     constexpr int kParamStride = 16;     // owner, name, constraintsStart/Count, num, flags
 
-    if (containersOff && containersSize >= kContainerStride) {
+    // Generic names are optional: silently skip tables that are out of range.
+    const size_t fileLen = meta.stream.Length();
+    auto inRange = [&](uint32_t off, int32_t size) {
+        return size > 0 && static_cast<size_t>(off) <= fileLen &&
+               static_cast<size_t>(size) <= fileLen - static_cast<size_t>(off);
+    };
+
+    if (containersOff && containersSize >= kContainerStride && inRange(containersOff, containersSize)) {
         const int count = containersSize / kContainerStride;
         meta.genericContainers.reserve(count);
         meta.stream.Seek(containersOff);
@@ -92,7 +99,7 @@ void LoadGenericTables(Metadata& meta, uint32_t containersOff, int32_t container
         }
     }
 
-    if (paramsOff && paramsSize >= kParamStride) {
+    if (paramsOff && paramsSize >= kParamStride && inRange(paramsOff, paramsSize)) {
         const int count = paramsSize / kParamStride;
         meta.genericParameters.reserve(count);
         meta.stream.Seek(paramsOff);
@@ -380,7 +387,8 @@ void Metadata::ReadHeaderClassic() {
 
     stringOffset = stringOff;
     defaultValueDataOffset = fieldAndParameterDefaultValueDataOffset;
-    stringLiteralDataOffset = stringLiteralDataOffset;
+    // The local variable shadows the member of the same name; assign explicitly.
+    this->stringLiteralDataOffset = stringLiteralDataOffset;
     (void)stringSize;
     (void)eventsOffset; (void)eventsSize;
     (void)propertiesOffset; (void)propertiesSize;
@@ -466,6 +474,25 @@ void Metadata::LoadTablesClassic(uint32_t imagesOff, int32_t imagesSize,
                                  uint32_t litOff, int32_t litSize) {
     // Measure one struct by reading until we know size from first element + remaining size.
     // Compute count via probing size of one record.
+    const size_t fileLen = stream.Length();
+    auto checkRange = [&](uint32_t off, int32_t size, const char* what) {
+        if (size <= 0) return;
+        if (static_cast<size_t>(off) > fileLen ||
+            static_cast<size_t>(size) > fileLen - static_cast<size_t>(off)) {
+            throw std::runtime_error(std::string("metadata section out of range: ") + what +
+                                     " (unsupported version or corrupt/encrypted file)");
+        }
+    };
+    checkRange(imagesOff, imagesSize, "images");
+    checkRange(typesOff, typesSize, "typeDefinitions");
+    checkRange(methodsOff, methodsSize, "methods");
+    checkRange(fieldsOff, fieldsSize, "fields");
+    checkRange(paramsOff, paramsSize, "parameters");
+    checkRange(nestedOff, nestedSize, "nestedTypes");
+    checkRange(ifacesOff, ifacesSize, "interfaces");
+    checkRange(fdvOff, fdvSize, "fieldDefaultValues");
+    checkRange(litOff, litSize, "stringLiterals");
+
     auto countByProbe = [&](uint32_t off, int32_t size, auto reader) -> int {
         if (size <= 0) return 0;
         stream.Seek(off);
@@ -615,6 +642,34 @@ void Metadata::ReadHeaderV38() {
     readSection(); // windowsRuntimeTypeNames
     readSection(); // windowsRuntimeStrings
     readSection(); // exportedTypeDefinitions
+
+    {
+        const size_t fileLen = stream.Length();
+        // minStride = smallest possible record size; count*minStride must fit in the section.
+        auto checkSec = [&](const SectionMeta& s, const char* what, uint64_t minStride) {
+            const bool bad =
+                s.count < 0 || s.sectionSize < 0 ||
+                static_cast<size_t>(s.count) > fileLen ||
+                (s.sectionSize > 0 &&
+                 (static_cast<size_t>(s.offset) > fileLen ||
+                  static_cast<size_t>(s.sectionSize) > fileLen - static_cast<size_t>(s.offset))) ||
+                (s.count > 0 && static_cast<uint64_t>(s.count) * minStride > static_cast<uint64_t>(s.sectionSize));
+            if (bad) {
+                throw std::runtime_error(std::string("metadata section invalid: ") + what +
+                                         " (unsupported metadata version, or corrupt/encrypted file)");
+            }
+        };
+        checkSec(stringLiteralsSec, "stringLiterals", 4);
+        checkSec(stringsSec, "strings", 0);
+        checkSec(methodsSec, "methods", 28);
+        checkSec(fieldDefaultValuesSec, "fieldDefaultValues", 9);
+        checkSec(parametersSec, "parameters", 9);
+        checkSec(fieldsSec, "fields", 9);
+        checkSec(nestedSec, "nestedTypes", 1);
+        checkSec(interfacesSec, "interfaces", 1);
+        checkSec(typeDefinitionsSec, "typeDefinitions", 76);
+        checkSec(imagesSec, "images", 36);
+    }
 
     stringOffset = stringsSec.offset;
     defaultValueDataOffset = defaultDataSec.offset;

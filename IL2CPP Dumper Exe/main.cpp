@@ -53,9 +53,18 @@ static void PrintUsage(const char* argv0) {
         << "IL2CPP Dumper v" << DUMPER_VERSION << " (static / offline)\n"
         << "Usage:\n"
         << "  " << argv0 << "                         (open GUI)\n"
-        << "  " << argv0 << " --cli <GameAssembly.dll> <global-metadata.dat> [output-dir]\n"
-        << "  " << argv0 << " --cli <game-folder> [output-dir]\n"
-        << "  " << argv0 << " --gui\n";
+        << "  " << argv0 << " --cli <GameAssembly.dll> <global-metadata.dat> [output-dir] [--bodies] [--unity]\n"
+        << "  " << argv0 << " --cli <game-folder> [output-dir] [--bodies] [--unity]\n"
+        << "  " << argv0 << " --gui\n"
+        << "Options:\n"
+        << "  --bodies   include capped native method bytes (bodyHex) in JSON\n"
+        << "  --unity    include UnityEngine / System / mscorlib images\n";
+}
+
+static std::string SelfExeName() {
+    wchar_t buf[MAX_PATH]{};
+    if (!GetModuleFileNameW(nullptr, buf, MAX_PATH)) return "dumper.exe";
+    return WideToUtf8(fs::path(buf).filename().wstring());
 }
 
 static bool FindNamedDll(const fs::path& folder, int depth, fs::path& assembly) {
@@ -145,12 +154,26 @@ static int RunCli(int argc, wchar_t** argv) {
         std::wstring a0 = argv[1];
         if (a0 == L"--cli" || a0 == L"-c") start = 2;
         if (a0 == L"-h" || a0 == L"--help" || a0 == L"/?") {
-            PrintUsage("dumper.exe");
+            PrintUsage(SelfExeName().c_str());
             return 0;
         }
     }
 
+    bool wantBodies = false;
+    bool wantUnity = false;
     for (int i = start; i < argc; ++i) {
+        const std::wstring arg = argv[i];
+        if (arg == L"--bodies") { wantBodies = true; continue; }
+        if (arg == L"--unity") { wantUnity = true; continue; }
+        if (arg == L"--log" && i + 1 < argc) {
+            // Write console output to a file (useful when launched from scripts / CI).
+            FILE* lf = nullptr;
+            if (_wfreopen_s(&lf, argv[++i], L"w", stdout) == 0 && lf) {
+                setvbuf(stdout, nullptr, _IONBF, 0);
+                std::ios::sync_with_stdio(true);
+            }
+            continue;
+        }
         fs::path p(argv[i]);
         if (fs::is_directory(p)) {
             if (assembly.empty() && metadata.empty()) {
@@ -168,11 +191,14 @@ static int RunCli(int argc, wchar_t** argv) {
             if (IsMetadataFile(p)) metadata = p.string();
             else if (assembly.empty()) assembly = p.string();
             else if (metadata.empty()) metadata = p.string();
+        } else if (!fs::exists(p) && output.empty()) {
+            // Not an existing input: treat it as the (to-be-created) output directory.
+            output = fs::absolute(p).string();
         }
     }
 
     if (assembly.empty() || metadata.empty()) {
-        PrintUsage("dumper.exe");
+        PrintUsage(SelfExeName().c_str());
         return 1;
     }
     if (!fs::exists(assembly) || !fs::exists(metadata)) {
@@ -186,6 +212,10 @@ static int RunCli(int argc, wchar_t** argv) {
     std::cout << "[*] output   : " << output << "\n";
 
     DumpConfig cfg;
+    cfg.emit_method_bodies = wantBodies;
+    cfg.include_unity_engine = wantUnity;
+    if (wantBodies) std::cout << "[*] native method bodies: on\n";
+    if (wantUnity) std::cout << "[*] unity/system images: included\n";
     const bool ok = GameDumper::DumpFromFiles(assembly, metadata, output, cfg);
     if (!ok) {
         std::cerr << "[!] dump failed\n";

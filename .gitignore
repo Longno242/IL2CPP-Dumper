@@ -51,3 +51,6 @@ GameDump.hpp
 
 # Local experiment sandbox (do not commit)
 il2cpp dummper test/
+
+# Local upload staging
+uc-upload/
