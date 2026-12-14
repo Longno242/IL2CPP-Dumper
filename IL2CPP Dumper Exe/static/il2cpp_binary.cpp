@@ -50,8 +50,15 @@ const uint8_t kUnityCoreFeature[] = {
 std::vector<size_t> FindPattern(const uint8_t* hay, size_t hayLen, const uint8_t* needle, size_t nlen) {
     std::vector<size_t> hits;
     if (nlen == 0 || hayLen < nlen) return hits;
-    for (size_t i = 0; i + nlen <= hayLen; ++i) {
-        if (std::memcmp(hay + i, needle, nlen) == 0) hits.push_back(i);
+    // memchr on the first byte skips most positions in a vectorised loop.
+    const uint8_t first = needle[0];
+    const uint8_t* p = hay;
+    const uint8_t* const last = hay + (hayLen - nlen); // last valid start
+    while (p <= last) {
+        p = static_cast<const uint8_t*>(std::memchr(p, first, static_cast<size_t>(last - p) + 1));
+        if (!p) break;
+        if (std::memcmp(p, needle, nlen) == 0) hits.push_back(static_cast<size_t>(p - hay));
+        ++p;
     }
     return hits;
 }
@@ -260,9 +267,19 @@ std::vector<SearchSection> Il2CppBinary::SearchableSections() const {
     return out;
 }
 
-std::vector<uint64_t> Il2CppBinary::FindReferences(uint64_t va) const {
-    std::vector<uint64_t> refs;
+// One pass over the searchable sections builds a sorted (value -> address) table of every
+// pointer-sized word that points inside the image. Each FindReferences() call is then a
+// binary search instead of a full scan of the (often 100MB+) binary.
+void Il2CppBinary::BuildReferenceIndex() const {
+    if (refIndexBuilt_) return;
+    refIndexBuilt_ = true;
+    refIndex_.clear();
+
     const size_t step = PointerSize();
+    const uint64_t lo = ImageBase;
+    const uint64_t hi = ImageBase + static_cast<uint64_t>(SizeOfImage);
+    if (hi <= lo || hi - lo > 0xFFFFFFFFull) return; // RVAs must fit in 32 bits
+
     for (const auto& sec : SearchableSections()) {
         if (sec.offsetEnd <= sec.offset) continue;
         const uint64_t end = std::min(sec.offsetEnd, static_cast<uint64_t>(data.size()));
@@ -275,10 +292,27 @@ std::vector<uint64_t> Il2CppBinary::FindReferences(uint64_t va) const {
             } else {
                 std::memcpy(&val, data.data() + off, 8);
             }
-            if (val == va) {
-                refs.push_back(sec.address + (off - sec.offset));
-            }
+            if (val < lo || val >= hi) continue;
+            const uint64_t addr = sec.address + (off - sec.offset);
+            if (addr < lo || addr >= hi) continue;
+            refIndex_.push_back({static_cast<uint32_t>(val - lo), static_cast<uint32_t>(addr - lo)});
         }
+    }
+    std::sort(refIndex_.begin(), refIndex_.end(), [](const RefEntry& a, const RefEntry& b) {
+        return a.value != b.value ? a.value < b.value : a.addr < b.addr;
+    });
+}
+
+std::vector<uint64_t> Il2CppBinary::FindReferences(uint64_t va) const {
+    std::vector<uint64_t> refs;
+    if (va < ImageBase || va - ImageBase >= SizeOfImage) return refs;
+    BuildReferenceIndex();
+
+    const uint32_t key = static_cast<uint32_t>(va - ImageBase);
+    auto it = std::lower_bound(refIndex_.begin(), refIndex_.end(), key,
+                               [](const RefEntry& e, uint32_t k) { return e.value < k; });
+    for (; it != refIndex_.end() && it->value == key; ++it) {
+        refs.push_back(ImageBase + static_cast<uint64_t>(it->addr));
     }
     return refs;
 }
@@ -804,6 +838,11 @@ std::string Il2CppBinary::GetTypeName(int32_t typeIndex, const Metadata& meta, i
                 if (it != byvalToTypeDef.end() &&
                     it->second >= 0 && it->second < static_cast<int32_t>(meta.typeDefs.size())) {
                     return wrapByref(nameFromTd(meta.typeDefs[static_cast<size_t>(it->second)]));
+                }
+                // Same class under a different Il2CppType entry (e.g. other attrs): static
+                // binaries keep the TypeDefinitionIndex in the data word.
+                if (idx >= 0 && idx < static_cast<int64_t>(meta.typeDefs.size())) {
+                    return wrapByref(nameFromTd(meta.typeDefs[static_cast<size_t>(idx)]));
                 }
                 return wrapByref("TypeHandle");
             }

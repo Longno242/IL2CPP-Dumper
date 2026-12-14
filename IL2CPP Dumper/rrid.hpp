@@ -210,7 +210,9 @@ public:
 	inline const void* get_raw() const { return field_; }
 	inline uint64_t get_static_rva() const { return static_rva_; }
 	inline uint64_t get_static_address() const { return 0; }
-	inline bool has_rva() const { return (flags_ & RRID_FIELD_ATTRIBUTE_STATIC) && static_rva_ != 0; }
+	inline bool is_static() const { return (flags_ & RRID_FIELD_ATTRIBUTE_STATIC) != 0; }
+	// Kept for compatibility: static fields expose an offset into the class static block, not an RVA.
+	inline bool has_rva() const { return is_static(); }
 
 	inline std::string get_offset_info() const {
 		char buf[64];

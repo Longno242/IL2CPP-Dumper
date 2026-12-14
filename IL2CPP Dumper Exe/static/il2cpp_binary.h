@@ -79,6 +79,10 @@ private:
     uint64_t FindMetadataRegistrationOld(int typeDefinitionsCount, long usagesCount);
     uint64_t FindMetadataRegistrationV21(int typeDefinitionsCount, bool pointerInExec);
     std::vector<uint64_t> FindReferences(uint64_t va) const;
+    void BuildReferenceIndex() const;
+    struct RefEntry { uint32_t value; uint32_t addr; };
+    mutable std::vector<RefEntry> refIndex_;
+    mutable bool refIndexBuilt_ = false;
     std::vector<SearchSection> SearchableSections() const;
     bool InMappedVa(uint64_t va) const;
     bool CheckPointerRangeMappedVa(const std::vector<uint64_t>& ptrs) const;

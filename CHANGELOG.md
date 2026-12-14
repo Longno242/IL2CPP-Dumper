@@ -2,15 +2,23 @@
 
 All notable changes to this project are documented here.
 
-## [Unreleased]
+## [v1.5.1] - 2026-12-14
+
+### Changed
+- **Static field names** — static fields are now `_StaticOffset` (offset inside the class static-field block) instead of `_RVA`, which implied a module address. JSON static fields use `offset`. Applies to both the EXE and the DLL. Static fields are no longer part of the `Diff` output, since they have no RVA.
+- **GUI keyboard support** — Tab / Shift+Tab / arrow keys move a focus ring, Space or Enter activates, Esc hides it. Shift+Enter on a Browse button picks a folder.
+- **GUI polish** — layout on a 4px grid, sentence-case labels, real corner radii (GDI `RoundRect` takes a diameter), option chips use neutral on/off states with a status dot instead of a green wall, one green dot marks a picked file, two font weights.
 
 ### Fixed
+- **Static EXE speed** — the registration search rescanned the whole binary for every candidate; it now uses a one-time sorted reference index and a `memchr`-based pattern search. Easy Red 2: ~26 s to 1.3 s. A large game that took ~2 minutes should now take seconds.
+- **Class types shown as `TypeHandle` (static, v27+)** — a field or parameter whose `Il2CppType` entry differs from the class's own (for example by attributes) was not resolved. It now falls back to the type index in the data word. On Easy Red 2 this fixed 10,090 unresolved names.
+- **Console lines ran together (GUI)** — the log edit box needs `\r\n`; entries now wrap onto separate lines.
 - **Enum values (static)** — default values were read from the PE instead of `global-metadata.dat`; now read from metadata with correct signedness and v29+ compressed ints.
 - **String literals (static, classic metadata)** — literal data offset was never set (shadowed variable), so `Strings.json` was garbage.
 - **Inflated generic names** — `GENERICINST` now resolves its definition (`List<System.String>`, `Func<System.Double, System.Double>`) and no longer copies the whole PE per lookup.
 - **Address mapping** — `MapVATR` no longer returns file offsets for zero-filled section tails; unmapped pointers are rejected instead of reading the PE header.
 - **Allocation guards** — table counts are bounds-checked against file size; metadata sections are validated up front; bad image ranges are skipped.
-- **Metadata v39** — static dump now fails fast with a clear message instead of allocating GBs (use the runtime DLL).
+- **Metadata v38/v39 (static)** — real support. v38+ stores some indices in the smallest width that fits; record sizes are now derived from each table's size/count and cross-checked, instead of guessed. Verified on a Unity 6 v39 game (31k types, 232k methods) in about 8 s. Anything newer than v39 still fails fast with a clear message.
 - **CLI** — a non-existent `output-dir` argument is created instead of silently ignored.
 
 ### Added

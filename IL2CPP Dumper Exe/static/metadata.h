@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include "binary_stream.h"
 #include <cstdint>
 #include <string>
@@ -94,7 +94,7 @@ struct GenericContainer {
 struct GenericParameter {
     int32_t ownerIndex = 0;
     uint32_t nameIndex = 0;
-    int16_t constraintsStart = 0;
+    int32_t constraintsStart = 0;
     int16_t constraintsCount = 0;
     uint16_t num = 0;
     uint16_t flags = 0;

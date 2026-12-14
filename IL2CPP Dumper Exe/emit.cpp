@@ -256,7 +256,7 @@ void WriteClassCpp(std::ostream& out, const DumpClass& cls, int indent) {
                 out << inner << "constexpr int64_t " << f.symbol << " = " << f.enum_value
                     << "; // " << f.signature << "\n";
             } else {
-                const uint64_t value = f.is_static ? f.rva : f.offset;
+                const uint64_t value = f.offset;
                 out << inner << "constexpr uint64_t " << f.symbol << " = " << Hex(value)
                     << "; // " << f.signature << "\n";
             }
@@ -316,7 +316,7 @@ void WriteClassCSharp(std::ostream& out, const DumpClass& cls, int indent) {
                     << "; // " << f.signature << "\n";
             } else {
                 out << inner << "public const ulong " << f.symbol << " = "
-                    << Hex(f.is_static ? f.rva : f.offset) << "; // " << f.signature << "\n";
+                    << Hex(f.offset) << "; // " << f.signature << "\n";
             }
         }
     }
@@ -369,7 +369,7 @@ void WriteClassRust(std::ostream& out, const DumpClass& cls, int indent) {
             } else {
                 const auto name = UniqueName(used, ToSnakeCase(f.symbol));
                 out << inner << "pub const " << name << ": u64 = "
-                    << Hex(f.is_static ? f.rva : f.offset) << "; // " << f.signature << "\n";
+                    << Hex(f.offset) << "; // " << f.signature << "\n";
             }
         }
     }
@@ -420,7 +420,7 @@ void WriteClassPython(std::ostream& out, const DumpClass& cls, int indent) {
             if (f.is_enum_value) {
                 out << inner << f.symbol << " = " << f.enum_value << "  # " << f.signature << "\n";
             } else {
-                out << inner << f.symbol << " = " << Hex(f.is_static ? f.rva : f.offset)
+                out << inner << f.symbol << " = " << Hex(f.offset)
                     << "  # " << f.signature << "\n";
             }
         }
@@ -517,7 +517,6 @@ void WriteClassJson(std::ostream& out, const DumpClass& cls, int indent, bool& f
         out << "\"type\": \"" << JsonEscape(f.type) << "\", ";
         out << "\"kind\": \"" << (f.is_enum_value ? "enumValue" : (f.is_static ? "static" : "instance")) << "\", ";
         if (f.is_enum_value) out << "\"value\": " << f.enum_value << ", ";
-        else if (f.is_static) out << "\"rva\": " << HexJson(f.rva) << ", ";
         else out << "\"offset\": " << HexJson(f.offset) << ", ";
         if (!f.string_value.empty()) out << "\"stringValue\": \"" << JsonEscape(f.string_value) << "\", ";
         if (!f.attributes.empty()) {
@@ -1014,7 +1013,7 @@ bool WriteDiff(const std::filesystem::path& prev_index, const std::filesystem::p
     std::unordered_map<std::string, std::pair<std::string, uint64_t>> new_map;
     for (const auto& e : root.index) {
         if (!e.rva) continue;
-        if (e.kind != "method" && e.kind != "staticField" && e.kind != "class") continue;
+        if (e.kind != "method" && e.kind != "class") continue;
         new_map[e.kind + "|" + e.full_name] = {e.kind, e.rva};
     }
 

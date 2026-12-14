@@ -22,7 +22,7 @@ Dump Unity IL2CPP metadata into readable C++, C#, Rust, Python, and JSON — eit
 - One-pass dump of IL2CPP images → classes → fields / methods
 - Multi-format output from the same walk (`hpp` / `cs` / `rs` / `py` / `json`)
 - Flat `Index.json` + per-assembly files under `images/`
-- Static fields as `_RVA`, instance fields as `_Offset`, methods as `_RVA`
+- Static fields as `_StaticOffset`, instance fields as `_Offset`, methods as `_RVA`
 - Parent types, interfaces, generics, nested types, enums
 - Runtime: auto-detect `GameAssembly` / `UserAssembly`, init retries, renamed-export recovery
 - Static GUI: drag-drop, output toggles (incl. native method **Bodies**), folder picker, GitHub self-update
@@ -78,7 +78,7 @@ namespace Assembly_CSharp {
 namespace Game_PlayerController {
     constexpr uint64_t ClassRVA = 0x1ABCDE0;
     constexpr uint64_t health_Offset     = 0x18;      // public int health
-    constexpr uint64_t maxHealth_RVA     = 0x2F0AB00; // public static int maxHealth
+    constexpr uint64_t maxHealth_StaticOffset = 0x10; // public static int maxHealth
     constexpr uint64_t TakeDamage_int_RVA = 0x1C3D4E0;
 }
 }
@@ -87,7 +87,8 @@ namespace Game_PlayerController {
 
 | Suffix | Meaning |
 |---|---|
-| `_RVA` | Offset in `GameAssembly.dll` (methods / static data offset) |
+| `_RVA` | Offset in `GameAssembly.dll` (methods) |
+| `_StaticOffset` | Offset inside the class static-field block (not a module RVA) |
 | `_Offset` | Instance field offset from object base |
 | `ClassRVA` | `Il2CppClass*` relative to module base |
 

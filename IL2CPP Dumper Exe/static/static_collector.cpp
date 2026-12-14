@@ -1,10 +1,11 @@
-﻿#define _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
 #include "static_collector.h"
 #include "il2cpp_binary.h"
 #include "metadata.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -319,7 +320,7 @@ DumpClass CollectClass(int typeIndex,
         const int32_t off = bin.GetFieldOffset(typeIndex, fi, meta);
         if (off >= 0) {
             if (df.is_static) {
-                // Offline: static field "offset" is often an index into static_fields; keep as offset, RVA unknown
+                // Static field: offset into the class static-field block, not a module RVA.
                 df.offset = static_cast<uint64_t>(off);
             } else {
                 df.offset = static_cast<uint64_t>(off);
@@ -341,12 +342,9 @@ DumpClass CollectClass(int typeIndex,
         if (df.is_enum_value) {
             df.symbol = UniqueName(used_fields, SanitizeIdent(df.name));
         } else {
-            const std::string suffix = df.is_static ? "_RVA" : "_Offset";
+            // Static fields: offset inside the class static-field block (not a module RVA).
+            const std::string suffix = df.is_static ? "_StaticOffset" : "_Offset";
             df.symbol = UniqueName(used_fields, SanitizeIdent(df.name) + suffix);
-            // For static offline dumps, emit the static field data offset under _RVA slot when positive
-            if (df.is_static && df.rva == 0 && df.offset) {
-                df.rva = df.offset;
-            }
         }
         out.fields.push_back(df);
 
@@ -471,9 +469,8 @@ bool Collect(const std::string& assembly_path,
         say("[*] loading metadata: " + metadata_path);
         Metadata meta(ReadFileBytes(metadata_path));
         say("[+] metadata version " + std::to_string(meta.version));
-        if (meta.version > 38.0) {
-            // Verified against a real v39 game: tables are misparsed (garbage image/type ranges,
-            // multi-GB allocations). Fail fast instead of producing a broken dump.
+        if (meta.version > 39.0 && !std::getenv("IL2CPP_DUMPER_ALLOW_NEWER")) {
+            // Layouts newer than v39 are unverified; fail fast instead of producing a broken dump.
             error_out = "metadata v" + std::to_string(static_cast<int>(meta.version)) +
                         " is not supported by the static dumper yet - use the runtime DLL instead";
             return false;
@@ -485,7 +482,14 @@ bool Collect(const std::string& assembly_path,
         say("[*] loading binary: " + assembly_path);
         Il2CppBinary bin(ReadFileBytes(assembly_path));
         say("[*] searching CodeRegistration / MetadataRegistration...");
-        if (!bin.PlusSearch(meta)) {
+        const auto searchStart = std::chrono::steady_clock::now();
+        const bool searchOk = bin.PlusSearch(meta);
+        {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - searchStart).count();
+            say("[*] registration search took " + std::to_string(ms) + " ms");
+        }
+        if (!searchOk) {
             error_out = bin.LastError().empty()
                 ? "failed to locate IL2CPP registrations in binary"
                 : bin.LastError();

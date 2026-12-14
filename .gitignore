@@ -54,3 +54,7 @@ il2cpp dummper test/
 
 # Local upload staging
 uc-upload/
+
+# Release packaging output
+release-staging/*.zip
+release-staging/*-pack/

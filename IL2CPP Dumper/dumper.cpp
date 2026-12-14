@@ -382,7 +382,7 @@ namespace {
             e.image = image;
             e.signature = BuildFieldSignature(f);
             if (isStatic) {
-                e.rva = f->get_static_rva();
+                e.offset = f->get_static_rva();
             } else {
                 e.offset = f->get_offset();
             }
@@ -434,8 +434,8 @@ namespace {
                 out << "\n" << inner << "// fields\n";
                 std::unordered_set<std::string> used{"ClassRVA"};
                 for (auto* f : fields) {
-                    const bool        is_static = f->has_rva();
-                    const std::string suffix    = is_static ? "_RVA" : "_Offset";
+                    const bool        is_static = f->is_static();
+                    const std::string suffix    = is_static ? "_StaticOffset" : "_Offset";
                     const std::string ident     = UniqueName(used, SanitizeIdent(f->get_name()) + suffix);
                     const uint64_t    value     = is_static ? f->get_static_rva() : f->get_offset();
                     out << inner << "constexpr uint64_t " << ident
@@ -517,8 +517,8 @@ namespace {
                 out << "\n" << inner << "// fields\n";
                 std::unordered_set<std::string> used{"ClassRVA"};
                 for (auto* f : fields) {
-                    const bool        is_static = f->has_rva();
-                    const std::string suffix    = is_static ? "_RVA" : "_Offset";
+                    const bool        is_static = f->is_static();
+                    const std::string suffix    = is_static ? "_StaticOffset" : "_Offset";
                     const std::string ident     = UniqueName(used, SanitizeIdent(f->get_name()) + suffix);
                     const uint64_t    value     = is_static ? f->get_static_rva() : f->get_offset();
                     out << inner << "public const ulong " << ident
@@ -596,8 +596,8 @@ namespace {
                 out << "\n" << inner << "// fields\n";
                 std::unordered_set<std::string> used{"CLASS_RVA"};
                 for (auto* f : fields) {
-                    const bool        is_static = f->has_rva();
-                    const std::string suffix    = is_static ? "_rva" : "_offset";
+                    const bool        is_static = f->is_static();
+                    const std::string suffix    = is_static ? "_static_offset" : "_offset";
                     const std::string name      = UniqueName(used, ToSnakeCase(SanitizeIdent(f->get_name())) + suffix);
                     const uint64_t    value     = is_static ? f->get_static_rva() : f->get_offset();
                     out << inner << "pub const " << name << ": u64 = "
@@ -670,8 +670,8 @@ namespace {
                 out << "\n" << inner << "# fields\n";
                 std::unordered_set<std::string> used{"CLASS_RVA"};
                 for (auto* f : fields) {
-                    const bool        is_static = f->has_rva();
-                    const std::string suffix    = is_static ? "_RVA" : "_Offset";
+                    const bool        is_static = f->is_static();
+                    const std::string suffix    = is_static ? "_StaticOffset" : "_Offset";
                     const std::string ident     = UniqueName(used, SanitizeIdent(f->get_name()) + suffix);
                     const uint64_t    value     = is_static ? f->get_static_rva() : f->get_offset();
                     out << inner << ident << " = " << Hex(value)
@@ -758,7 +758,7 @@ namespace {
         for (auto* f : fields) {
             if (!first_field) out << ',';
             first_field = false;
-            const bool is_static = f->has_rva();
+            const bool is_static = f->is_static();
             out << "\n" << inner << "  {";
             out << "\"name\": \"" << JsonEscape(f->get_name()) << "\", ";
             out << "\"type\": \"" << JsonEscape(f->get_type()) << "\", ";
@@ -766,7 +766,7 @@ namespace {
             if (is_enum) {
                 out << "\"value\": " << f->get_offset() << ", ";
             } else if (is_static) {
-                out << "\"rva\": " << HexJson(f->get_static_rva()) << ", ";
+                out << "\"offset\": " << HexJson(f->get_static_rva()) << ", ";
             } else {
                 out << "\"offset\": " << HexJson(f->get_offset()) << ", ";
             }
@@ -961,7 +961,8 @@ namespace {
         out << "  Index.json    - flat search index (methods, fields, classes)\n";
         out << "  images/       - per-assembly C# files\n\n";
         out << "Suffix guide:\n";
-        out << "  *_RVA on methods/static fields = offset from GameAssembly.dll base\n";
+        out << "  *_RVA on methods                = offset from GameAssembly.dll base\n";
+        out << "  *_StaticOffset on static fields = offset into the class static-field block\n";
         out << "  *_Offset on instance fields    = offset from the object pointer\n";
         out << "  ClassRVA / CLASS_RVA           = Il2CppClass* address offset\n";
     }

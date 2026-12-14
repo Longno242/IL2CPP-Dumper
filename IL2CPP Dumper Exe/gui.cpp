@@ -55,6 +55,22 @@ constexpr COLORREF COL_PRIMARY_H = RGB(255, 255, 255);
 constexpr COLORREF COL_ON_PRIMARY = RGB(18, 18, 20);
 constexpr COLORREF COL_OK = RGB(140, 200, 150);
 constexpr COLORREF COL_LINE = RGB(36, 36, 42);
+constexpr COLORREF COL_FOCUS = RGB(176, 176, 196);
+constexpr COLORREF COL_CHIP_ON = RGB(40, 40, 48);
+constexpr COLORREF COL_CHIP_ON_H = RGB(50, 50, 60);
+constexpr COLORREF COL_CHIP_ON_BORDER = RGB(72, 72, 84);
+
+// Spacing sits on a 4px grid. Radius is the real corner radius (RoundFill doubles it for GDI).
+constexpr int kPage = 32;        // page edge
+constexpr int kGap = 12;         // gap between siblings
+constexpr int kPad = 20;         // padding inside panels
+constexpr int kRadiusControl = 8;
+constexpr int kRadiusPanel = 12;
+constexpr int kControlH = 40;
+constexpr int kDropH = 96;
+constexpr int kChipH = 28;
+constexpr int kChipGap = 8;
+constexpr int kOptCount = 13;
 
 enum : int {
     ID_DROP_ASM = 1001,
@@ -105,12 +121,14 @@ struct Ui {
     RECT rcAsm{}, rcMeta{}, rcDump{}, rcUpdate{}, rcSetOut{}, rcOpenOut{};
     RECT rcBrowseAsm{}, rcBrowseMeta{};
     RECT rcOutPath{}, rcOpts{};
-    RECT rcOpt[13]{};
+    RECT rcOpt[kOptCount]{};
     RECT rcLogFrame{};
 
     DumpConfig cfg{};
 
     int hover = 0;
+    int focusId = 0;            // keyboard focus (a control id from FocusOrder)
+    bool focusVisible = false;  // ring shows only after keyboard use
     std::atomic<bool> dumping{ false };
     std::atomic<bool> updateBusy{ false };
     std::atomic<bool> alive{ true };
@@ -141,7 +159,7 @@ constexpr OptDef kOpts[] = {
     { ID_OPT_DIFF,    L"Diff",         &DumpConfig::emit_diff },
     { ID_OPT_BODIES,  L"Bodies",       &DumpConfig::emit_method_bodies },
 };
-static_assert(sizeof(kOpts) / sizeof(kOpts[0]) == 13, "opt rect array size");
+static_assert(sizeof(kOpts) / sizeof(kOpts[0]) == kOptCount, "opt rect array size");
 
 Ui g;
 
@@ -286,6 +304,13 @@ void FlushLogToEdit() {
         chunk.swap(g.logPending);
     }
     if (chunk.empty() || !g.logEdit) return;
+    std::wstring crlf;
+    crlf.reserve(chunk.size() + 16);
+    for (wchar_t c : chunk) {
+        if (c == L'\n') crlf += L'\r';
+        crlf += c;
+    }
+    chunk.swap(crlf);
     int len = GetWindowTextLengthW(g.logEdit);
     SendMessageW(g.logEdit, EM_SETSEL, len, len);
     SendMessageW(g.logEdit, EM_REPLACESEL, FALSE, (LPARAM)chunk.c_str());
@@ -296,64 +321,68 @@ void Layout(HWND hwnd) {
     GetClientRect(hwnd, &rc);
     const int w = rc.right - rc.left;
     const int h = rc.bottom - rc.top;
-    const int m = 28;
-    const int gap = 12;
-    const int dropH = 86;
-    const int btnH = 40;
-    const int top = 78;
+    const int top = 96;   // below the header hairline at y=80
 
-    g.rcAsm = { m, top, w - m, top + dropH };
-    g.rcMeta = { m, top + dropH + gap, w - m, top + dropH * 2 + gap };
+    g.rcAsm = { kPage, top, w - kPage, top + kDropH };
+    g.rcMeta = { kPage, top + kDropH + kGap, w - kPage, top + kDropH * 2 + kGap };
 
     const int browseW = 88;
-    g.rcBrowseAsm = { g.rcAsm.right - browseW - 16, g.rcAsm.top + (dropH - 32) / 2,
-                      g.rcAsm.right - 16, g.rcAsm.top + (dropH - 32) / 2 + 32 };
-    g.rcBrowseMeta = { g.rcMeta.right - browseW - 16, g.rcMeta.top + (dropH - 32) / 2,
-                       g.rcMeta.right - 16, g.rcMeta.top + (dropH - 32) / 2 + 32 };
+    const int browseH = 32;
+    const int browseY = (kDropH - browseH) / 2;
+    g.rcBrowseAsm = { g.rcAsm.right - browseW - kPad, g.rcAsm.top + browseY,
+                      g.rcAsm.right - kPad, g.rcAsm.top + browseY + browseH };
+    g.rcBrowseMeta = { g.rcMeta.right - browseW - kPad, g.rcMeta.top + browseY,
+                       g.rcMeta.right - kPad, g.rcMeta.top + browseY + browseH };
 
     const int rowY = g.rcMeta.bottom + 16;
-    const int dumpW = 156;
-    const int sideW = 110;
-    g.rcDump = { m, rowY, m + dumpW, rowY + btnH };
-    g.rcUpdate = { m + dumpW + gap, rowY, m + dumpW + gap + sideW, rowY + btnH };
-    g.rcSetOut = { m + dumpW + gap * 2 + sideW, rowY,
-                   m + dumpW + gap * 2 + sideW * 2, rowY + btnH };
-    g.rcOpenOut = { m + dumpW + gap * 3 + sideW * 2, rowY,
-                    m + dumpW + gap * 3 + sideW * 3, rowY + btnH };
+    const int dumpW = 160;
+    const int sideW = 112;
+    g.rcDump = { kPage, rowY, kPage + dumpW, rowY + kControlH };
+    g.rcUpdate = { kPage + dumpW + kGap, rowY, kPage + dumpW + kGap + sideW, rowY + kControlH };
+    g.rcSetOut = { kPage + dumpW + kGap * 2 + sideW, rowY,
+                   kPage + dumpW + kGap * 2 + sideW * 2, rowY + kControlH };
+    g.rcOpenOut = { kPage + dumpW + kGap * 3 + sideW * 2, rowY,
+                    kPage + dumpW + kGap * 3 + sideW * 3, rowY + kControlH };
 
-    const int outY = rowY + btnH + 12;
-    const int outH = 34;
-    g.rcOutPath = { m, outY, w - m, outY + outH };
+    const int outY = rowY + kControlH + kGap;
+    const int outH = 36;
+    g.rcOutPath = { kPage, outY, w - kPage, outY + outH };
 
-    // Option chips in two wrapping rows under the output path.
-    const int chipH = 28;
-    const int chipGap = 6;
-    int ox = m;
-    int oy = outY + outH + 12;
-    const int maxX = w - m;
+    // Option chips wrap under the output path: dot, label, 12px padding each side.
+    int ox = kPage;
+    int oy = outY + outH + kGap;
+    const int maxX = w - kPage;
     HDC measure = GetDC(hwnd);
     HFONT oldFont = (HFONT)SelectObject(measure, g.fontLabel ? g.fontLabel : GetStockObject(DEFAULT_GUI_FONT));
-    for (int i = 0; i < 13; ++i) {
+    for (int i = 0; i < kOptCount; ++i) {
         SIZE sz{};
         GetTextExtentPoint32W(measure, kOpts[i].label, (int)wcslen(kOpts[i].label), &sz);
-        const int chipW = sz.cx + 22;
-        if (ox + chipW > maxX && ox > m) {
-            ox = m;
-            oy += chipH + chipGap;
+        const int chipW = sz.cx + 36;
+        if (ox + chipW > maxX && ox > kPage) {
+            ox = kPage;
+            oy += kChipH + kChipGap;
         }
-        g.rcOpt[i] = { ox, oy, ox + chipW, oy + chipH };
-        ox += chipW + chipGap;
+        g.rcOpt[i] = { ox, oy, ox + chipW, oy + kChipH };
+        ox += chipW + kChipGap;
     }
     SelectObject(measure, oldFont);
     ReleaseDC(hwnd, measure);
 
-    g.rcOpts = { m, outY + outH + 8, w - m, oy + chipH + 4 };
+    g.rcOpts = { kPage, outY + outH + kGap, w - kPage, oy + kChipH };
 
-    const int logTop = g.rcOpts.bottom + 14;
-    g.rcLogFrame = { m, logTop, w - m, h - m };
+    const int logTop = g.rcOpts.bottom + 16;
+    g.rcLogFrame = { kPage, logTop, w - kPage, h - kPage };
     if (g.logEdit) {
-        MoveWindow(g.logEdit, m + 14, logTop + 34, w - m * 2 - 28, h - logTop - m - 48, TRUE);
+        const int pad = 16;
+        const int labelH = 40;
+        MoveWindow(g.logEdit, kPage + pad, logTop + labelH,
+                   w - kPage * 2 - pad * 2, h - kPage - pad - (logTop + labelH), TRUE);
     }
+}
+HFONT MakeFont(int px, int weight, const wchar_t* face, bool mono = false) {
+    return CreateFontW(-px, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                       CLEARTYPE_QUALITY, (mono ? FIXED_PITCH | FF_MODERN : DEFAULT_PITCH | FF_SWISS), face);
 }
 
 void FillRectColor(HDC hdc, const RECT& r, COLORREF c) {
@@ -362,18 +391,30 @@ void FillRectColor(HDC hdc, const RECT& r, COLORREF c) {
     DeleteObject(br);
 }
 
-void RoundFill(HDC hdc, const RECT& r, int rad, COLORREF fill, COLORREF border) {
+// `radius` is the visual corner radius; GDI's RoundRect takes the corner ellipse diameter.
+void RoundFill(HDC hdc, const RECT& r, int radius, COLORREF fill, COLORREF border) {
     HBRUSH br = CreateSolidBrush(fill);
     HPEN pen = CreatePen(PS_SOLID, 1, border);
     HGDIOBJ oldBr = SelectObject(hdc, br);
     HGDIOBJ oldPen = SelectObject(hdc, pen);
-    RoundRect(hdc, r.left, r.top, r.right, r.bottom, rad, rad);
+    RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
     SelectObject(hdc, oldBr);
     SelectObject(hdc, oldPen);
     DeleteObject(br);
     DeleteObject(pen);
 }
 
+void FillDot(HDC hdc, int x, int cy, int size, COLORREF c) {
+    HBRUSH br = CreateSolidBrush(c);
+    HPEN pen = CreatePen(PS_SOLID, 1, c);
+    HGDIOBJ oldBr = SelectObject(hdc, br);
+    HGDIOBJ oldPen = SelectObject(hdc, pen);
+    Ellipse(hdc, x, cy - size / 2, x + size, cy + size / 2);
+    SelectObject(hdc, oldBr);
+    SelectObject(hdc, oldPen);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
 void DrawTextIn(HDC hdc, const RECT& r, const wchar_t* text, COLORREF color, HFONT font, UINT fmt) {
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, color);
@@ -410,7 +451,7 @@ int HitTest(int x, int y) {
     if (PtIn(g.rcOpenOut, x, y)) return ID_BTN_OPEN_OUT;
     if (PtIn(g.rcBrowseAsm, x, y)) return ID_BTN_BROWSE_ASM;
     if (PtIn(g.rcBrowseMeta, x, y)) return ID_BTN_BROWSE_META;
-    for (int i = 0; i < 13; ++i) {
+    for (int i = 0; i < kOptCount; ++i) {
         if (PtIn(g.rcOpt[i], x, y)) return kOpts[i].id;
     }
     if (PtIn(g.rcOutPath, x, y)) return ID_OUT_PATH;
@@ -422,62 +463,69 @@ int HitTest(int x, int y) {
 void DrawChip(HDC hdc, const RECT& r, const wchar_t* label, bool on, bool hover) {
     COLORREF fill, border, text;
     if (on) {
-        fill = hover ? RGB(48, 72, 54) : RGB(28, 42, 32);
-        border = hover ? RGB(70, 110, 78) : RGB(48, 72, 54);
-        text = COL_OK;
+        fill = hover ? COL_CHIP_ON_H : COL_CHIP_ON;
+        border = COL_CHIP_ON_BORDER;
+        text = COL_TEXT;
     } else {
-        fill = hover ? COL_BTN_H : COL_BTN;
+        fill = hover ? COL_BTN : COL_BG;
         border = hover ? COL_BORDER_H : COL_BORDER;
         text = COL_MUTED;
     }
-    RoundFill(hdc, r, 8, fill, border);
-    DrawTextIn(hdc, r, label, text, g.fontLabel, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    RoundFill(hdc, r, kRadiusControl, fill, border);
+    const int cy = (r.top + r.bottom) / 2;
+    if (on) FillDot(hdc, r.left + 12, cy, 6, COL_TEXT);
+    RECT tr = { r.left + 24, r.top, r.right - 12, r.bottom };
+    DrawTextIn(hdc, tr, label, text, g.fontLabel, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 }
 
 void DrawPrimaryBtn(HDC hdc, const RECT& r, const wchar_t* label, bool hover, bool enabled) {
-    COLORREF fill = !enabled ? COL_DIM : (hover ? COL_PRIMARY_H : COL_PRIMARY);
-    COLORREF text = enabled ? COL_ON_PRIMARY : RGB(40, 40, 44);
-    RoundFill(hdc, r, 10, fill, fill);
-    DrawTextIn(hdc, r, label, text, g.fontBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (!enabled) {
+        RoundFill(hdc, r, kRadiusControl, COL_BTN, COL_BORDER);
+        DrawTextIn(hdc, r, label, COL_DIM, g.fontBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        return;
+    }
+    const COLORREF fill = hover ? COL_PRIMARY_H : COL_PRIMARY;
+    RoundFill(hdc, r, kRadiusControl, fill, fill);
+    DrawTextIn(hdc, r, label, COL_ON_PRIMARY, g.fontBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
 void DrawGhostBtn(HDC hdc, const RECT& r, const wchar_t* label, bool hover, bool enabled) {
     COLORREF fill = hover && enabled ? COL_BTN_H : COL_BTN;
     COLORREF border = hover && enabled ? COL_BORDER_H : COL_BORDER;
-    RoundFill(hdc, r, 10, fill, border);
-    DrawTextIn(hdc, r, label, enabled ? COL_TEXT : COL_MUTED, g.fontBtn,
+    RoundFill(hdc, r, kRadiusControl, fill, border);
+    DrawTextIn(hdc, r, label, enabled ? COL_TEXT : COL_DIM, g.fontBtn,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
+// A drop zone: status dot + label, then the picked file name and its full path.
 void DrawDropZone(HDC hdc, const RECT& r, const wchar_t* label, const wchar_t* hint,
                   const std::wstring& path, bool hover) {
     const bool filled = !path.empty();
-    COLORREF fill = hover ? COL_SURFACE2 : COL_SURFACE;
-    COLORREF border = hover ? COL_BORDER_H : (filled ? COL_BORDER : COL_DIM);
-    RoundFill(hdc, r, 14, fill, border);
+    RoundFill(hdc, r, kRadiusPanel, hover ? COL_SURFACE2 : COL_SURFACE,
+              hover ? COL_BORDER_H : COL_BORDER);
 
-    RECT badge = { r.left + 18, r.top + 16, r.left + 78, r.top + 36 };
-    RoundFill(hdc, badge, 8, filled ? RGB(28, 42, 32) : RGB(36, 36, 42),
-              filled ? RGB(48, 72, 54) : COL_BORDER);
-    DrawTextIn(hdc, badge, filled ? L"SET" : L"DROP",
-               filled ? COL_OK : COL_MUTED, g.fontLabel, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    RECT titleRc = { r.left + 90, r.top + 16, r.right - 110, r.top + 36 };
+    const int right = r.right - kPad - 88 - kPad;   // leave room for Browse
+    RECT titleRc = { r.left + kPad, r.top + 16, right, r.top + 36 };
+    FillDot(hdc, r.left + kPad, (titleRc.top + titleRc.bottom) / 2, 8, filled ? COL_OK : COL_DIM);
+    titleRc.left += 20;
     DrawTextIn(hdc, titleRc, label, COL_MUTED, g.fontLabel, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    RECT pathRc = { r.left + 18, r.top + 48, r.right - 110, r.bottom - 16 };
+    RECT pathRc = { r.left + kPad, r.top + 40, right, r.bottom - 16 };
     if (filled) {
         std::wstring name = DisplayName(path);
-        RECT nameRc = { pathRc.left, pathRc.top, pathRc.right, pathRc.top + 22 };
-        RECT fullRc = { pathRc.left, pathRc.top + 22, pathRc.right, pathRc.bottom };
+        RECT nameRc = { pathRc.left, pathRc.top, pathRc.right, pathRc.top + 24 };
+        RECT fullRc = { pathRc.left, pathRc.top + 24, pathRc.right, pathRc.bottom };
         DrawTextIn(hdc, nameRc, name.c_str(), COL_TEXT, g.fontUi,
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        DrawTextIn(hdc, fullRc, path.c_str(), COL_DIM, g.fontLabel,
+        DrawTextIn(hdc, fullRc, path.c_str(), COL_MUTED, g.fontLabel,
                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_PATH_ELLIPSIS);
     } else {
         DrawTextIn(hdc, pathRc, hint, COL_MUTED, g.fontUi, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 }
+
+const RECT* RectForId(int id);
+void DrawFocusRing(HDC hdc, const RECT& r);
 
 void Paint(HWND hwnd) {
     PAINTSTRUCT ps;
@@ -491,64 +539,81 @@ void Paint(HWND hwnd) {
 
     FillRectColor(mem, rc, COL_BG);
 
-    RECT title = { 28, 22, rc.right - 100, 48 };
+    RECT title = { kPage, 20, rc.right - 120, 52 };
     DrawTextIn(mem, title, L"IL2CPP Dumper", COL_TEXT, g.fontTitle, DT_LEFT | DT_SINGLELINE);
-    RECT sub = { 28, 48, rc.right - 28, 68 };
-    DrawTextIn(mem, sub, L"Offline metadata export  ·  drag files or browse",
+    RECT sub = { kPage, 56, rc.right - kPage, 72 };
+    DrawTextIn(mem, sub, L"Offline metadata export  \u00B7  drop files or browse",
                COL_MUTED, g.fontLabel, DT_LEFT | DT_SINGLELINE);
 
-    RECT ver = { 28, 22, rc.right - 28, 48 };
+    RECT ver = { kPage, 20, rc.right - kPage, 52 };
     std::wstring verText = L"v" DUMPER_VERSION_W;
-    DrawTextIn(mem, ver, verText.c_str(), COL_DIM, g.fontLabel, DT_RIGHT | DT_SINGLELINE);
+    DrawTextIn(mem, ver, verText.c_str(), COL_MUTED, g.fontLabel, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
-    DrawHLine(mem, 28, rc.right - 28, 72, COL_LINE);
+    DrawHLine(mem, kPage, rc.right - kPage, 80, COL_LINE);
 
-    DrawDropZone(mem, g.rcAsm, L"ASSEMBLY", L"GameAssembly.dll  ·  UserAssembly.dll  ·  game folder",
+    DrawDropZone(mem, g.rcAsm, L"Assembly", L"GameAssembly.dll  \u00B7  UserAssembly.dll  \u00B7  game folder",
                  g.assembly, g.hover == ID_DROP_ASM || g.hover == ID_BTN_BROWSE_ASM);
-    DrawDropZone(mem, g.rcMeta, L"METADATA", L"global-metadata.dat",
+    DrawDropZone(mem, g.rcMeta, L"Metadata", L"global-metadata.dat",
                  g.metadata, g.hover == ID_DROP_META || g.hover == ID_BTN_BROWSE_META);
 
     DrawGhostBtn(mem, g.rcBrowseAsm, L"Browse", g.hover == ID_BTN_BROWSE_ASM, !g.dumping);
     DrawGhostBtn(mem, g.rcBrowseMeta, L"Browse", g.hover == ID_BTN_BROWSE_META, !g.dumping);
 
     const bool canDump = !g.dumping && !g.assembly.empty() && !g.metadata.empty() && AnyEmitEnabled();
-    DrawPrimaryBtn(mem, g.rcDump, g.dumping ? L"Dumping..." : L"Start Dump",
+    DrawPrimaryBtn(mem, g.rcDump, g.dumping ? L"Dumping" : L"Start dump",
                   g.hover == ID_BTN_DUMP, canDump);
-    DrawGhostBtn(mem, g.rcUpdate, g.updateBusy ? L"Checking..." : L"Updates",
+    DrawGhostBtn(mem, g.rcUpdate, g.updateBusy ? L"Checking" : L"Updates",
                  g.hover == ID_BTN_UPDATE, !g.updateBusy);
-    DrawGhostBtn(mem, g.rcSetOut, L"Set Folder", g.hover == ID_BTN_SET_OUT, !g.dumping);
+    DrawGhostBtn(mem, g.rcSetOut, L"Set folder", g.hover == ID_BTN_SET_OUT, !g.dumping);
     DrawGhostBtn(mem, g.rcOpenOut, L"Open", g.hover == ID_BTN_OPEN_OUT, true);
 
     {
         const bool hoverOut = g.hover == ID_OUT_PATH || g.hover == ID_BTN_SET_OUT;
-        RoundFill(mem, g.rcOutPath, 10, hoverOut ? COL_SURFACE2 : COL_SURFACE,
+        RoundFill(mem, g.rcOutPath, kRadiusControl, hoverOut ? COL_SURFACE2 : COL_SURFACE,
                   hoverOut ? COL_BORDER_H : COL_BORDER);
-        RECT badge = { g.rcOutPath.left + 10, g.rcOutPath.top + 6,
-                       g.rcOutPath.left + 72, g.rcOutPath.bottom - 6 };
-        RoundFill(mem, badge, 6, RGB(36, 36, 42), COL_BORDER);
-        DrawTextIn(mem, badge, L"OUTPUT", COL_MUTED, g.fontLabel,
-                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        RECT pathRc = { g.rcOutPath.left + 82, g.rcOutPath.top, g.rcOutPath.right - 12, g.rcOutPath.bottom };
+        RECT label = { g.rcOutPath.left + 16, g.rcOutPath.top, g.rcOutPath.left + 80, g.rcOutPath.bottom };
+        DrawTextIn(mem, label, L"Output", COL_MUTED, g.fontLabel, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT pathRc = { g.rcOutPath.left + 80, g.rcOutPath.top, g.rcOutPath.right - 16, g.rcOutPath.bottom };
         const std::wstring outText = g.output.empty() ? DesktopGameDumpW() : g.output;
         DrawTextIn(mem, pathRc, outText.c_str(), COL_TEXT, g.fontUi,
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_PATH_ELLIPSIS);
     }
 
-    for (int i = 0; i < 13; ++i) {
+    for (int i = 0; i < kOptCount; ++i) {
         const bool on = g.cfg.*(kOpts[i].flag);
         DrawChip(mem, g.rcOpt[i], kOpts[i].label, on, g.hover == kOpts[i].id);
     }
 
-    RoundFill(mem, g.rcLogFrame, 14, COL_SURFACE, COL_BORDER);
-    RECT logLabel = { g.rcLogFrame.left + 18, g.rcLogFrame.top + 10,
-                      g.rcLogFrame.right - 18, g.rcLogFrame.top + 30 };
-    DrawTextIn(mem, logLabel, L"CONSOLE", COL_MUTED, g.fontLabel, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RoundFill(mem, g.rcLogFrame, kRadiusPanel, COL_SURFACE, COL_BORDER);
+    RECT logLabel = { g.rcLogFrame.left + 16, g.rcLogFrame.top + 12,
+                      g.rcLogFrame.right - 16, g.rcLogFrame.top + 32 };
+    DrawTextIn(mem, logLabel, L"Console", COL_MUTED, g.fontLabel, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    if (g.focusVisible) {
+        if (const RECT* fr = RectForId(g.focusId)) DrawFocusRing(mem, *fr);
+    }
 
     BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
     DeleteDC(mem);
     EndPaint(hwnd, &ps);
+}
+std::wstring ShowAndGetPath(IFileOpenDialog* dlg, HWND owner) {
+    std::wstring result;
+    if (SUCCEEDED(dlg->Show(owner))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                result = path;
+                CoTaskMemFree(path);
+            }
+            item->Release();
+        }
+    }
+    dlg->Release();
+    return result;
 }
 
 std::wstring OpenFileDialog(HWND owner, bool assemblySlot) {
@@ -584,21 +649,9 @@ std::wstring OpenFileDialog(HWND owner, bool assemblySlot) {
         dlg->SetDefaultExtension(L"dat");
     }
 
-    std::wstring result;
-    if (SUCCEEDED(dlg->Show(owner))) {
-        IShellItem* item = nullptr;
-        if (SUCCEEDED(dlg->GetResult(&item)) && item) {
-            PWSTR path = nullptr;
-            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                result = path;
-                CoTaskMemFree(path);
-            }
-            item->Release();
-        }
-    }
-    dlg->Release();
-    return result;
+    return ShowAndGetPath(dlg, owner);
 }
+
 
 std::wstring OpenFolderDialog(HWND owner, const wchar_t* title = L"Select game folder") {
     IFileOpenDialog* dlg = nullptr;
@@ -612,21 +665,9 @@ std::wstring OpenFolderDialog(HWND owner, const wchar_t* title = L"Select game f
     dlg->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
     dlg->SetTitle(title ? title : L"Select folder");
 
-    std::wstring result;
-    if (SUCCEEDED(dlg->Show(owner))) {
-        IShellItem* item = nullptr;
-        if (SUCCEEDED(dlg->GetResult(&item)) && item) {
-            PWSTR path = nullptr;
-            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                result = path;
-                CoTaskMemFree(path);
-            }
-            item->Release();
-        }
-    }
-    dlg->Release();
-    return result;
+    return ShowAndGetPath(dlg, owner);
 }
+
 
 void AssignDroppedPath(const fs::path& path, bool preferAsmSlot) {
     std::error_code ec;
@@ -869,27 +910,109 @@ void OfferUpdateDialog() {
     }).detach();
 }
 
+// ---- keyboard focus -------------------------------------------------------
+
+constexpr int kFocusFixed[] = {
+    ID_BTN_BROWSE_ASM, ID_BTN_BROWSE_META, ID_BTN_DUMP, ID_BTN_UPDATE, ID_BTN_SET_OUT, ID_BTN_OPEN_OUT,
+};
+constexpr int kFocusCount = (int)(sizeof(kFocusFixed) / sizeof(kFocusFixed[0])) + kOptCount;
+
+int FocusIdAt(int index) {
+    constexpr int fixed = (int)(sizeof(kFocusFixed) / sizeof(kFocusFixed[0]));
+    return index < fixed ? kFocusFixed[index] : kOpts[index - fixed].id;
+}
+
+int FocusIndexOf(int id) {
+    for (int i = 0; i < kFocusCount; ++i) if (FocusIdAt(i) == id) return i;
+    return -1;
+}
+
+const RECT* RectForId(int id) {
+    switch (id) {
+    case ID_BTN_BROWSE_ASM: return &g.rcBrowseAsm;
+    case ID_BTN_BROWSE_META: return &g.rcBrowseMeta;
+    case ID_BTN_DUMP: return &g.rcDump;
+    case ID_BTN_UPDATE: return &g.rcUpdate;
+    case ID_BTN_SET_OUT: return &g.rcSetOut;
+    case ID_BTN_OPEN_OUT: return &g.rcOpenOut;
+    }
+    for (int i = 0; i < kOptCount; ++i) if (kOpts[i].id == id) return &g.rcOpt[i];
+    return nullptr;
+}
+
+// Tab / Shift+Tab / arrows. Wraps around.
+void MoveFocus(int step) {
+    int idx = FocusIndexOf(g.focusId);
+    if (idx < 0) idx = step > 0 ? -1 : 0;
+    idx = (idx + step + kFocusCount) % kFocusCount;
+    g.focusId = FocusIdAt(idx);
+    g.focusVisible = true;
+    InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
+void DrawFocusRing(HDC hdc, const RECT& r) {
+    HPEN pen = CreatePen(PS_SOLID, 2, COL_FOCUS);
+    HGDIOBJ oldPen = SelectObject(hdc, pen);
+    HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    const int out = 3;
+    const int d = (kRadiusControl + out) * 2;
+    RoundRect(hdc, r.left - out, r.top - out, r.right + out, r.bottom + out, d, d);
+    SelectObject(hdc, oldBr);
+    SelectObject(hdc, oldPen);
+    DeleteObject(pen);
+}
+
+// Shared by mouse clicks and Space/Enter.
+void Activate(HWND hwnd, int id) {
+    const bool locked = g.dumping.load();
+    switch (id) {
+    case ID_BTN_DUMP: StartDump(); break;
+    case ID_BTN_UPDATE: StartUpdateCheck(true); break;
+    case ID_BTN_SET_OUT:
+    case ID_OUT_PATH:
+        if (!locked) PickOutputFolder();
+        break;
+    case ID_BTN_OPEN_OUT: {
+        if (g.output.empty()) g.output = DesktopGameDumpW();
+        std::error_code ec;
+        fs::create_directories(g.output, ec);
+        ShellExecuteW(hwnd, L"open", g.output.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    }
+    case ID_BTN_BROWSE_ASM:
+    case ID_BTN_BROWSE_META: {
+        if (locked) break;
+        const bool asmSlot = id == ID_BTN_BROWSE_ASM;
+        const bool folder = (GetKeyState(VK_SHIFT) & 0x8000) != 0;   // Shift = pick a game folder
+        auto f = folder ? OpenFolderDialog(hwnd, L"Select game folder") : OpenFileDialog(hwnd, asmSlot);
+        if (!f.empty()) AssignDroppedPath(f, asmSlot);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    }
+    default:
+        if (bool* flag = OptFlag(id)) {
+            *flag = !*flag;
+            // Keep at least one emit format on (Unity/System is not an emit).
+            if (!IsFilterOnlyOpt(id) && !AnyEmitEnabled()) {
+                *flag = true;
+                AppendLog(L"[!] keep at least one output format enabled");
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
+    }
+}
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CREATE: {
         g.hwnd = hwnd;
         g.brLog = CreateSolidBrush(COL_SURFACE);
-        g.fontTitle = CreateFontW(26, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        g.fontUi = CreateFontW(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        g.fontBtn = CreateFontW(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        g.fontLabel = CreateFontW(11, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        g.fontMono = CreateFontW(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                 CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
-
+        // Negative height = character height in pixels. Two weights only.
+        g.fontTitle = MakeFont(24, FW_NORMAL, L"Segoe UI");
+        g.fontUi = MakeFont(15, FW_NORMAL, L"Segoe UI");
+        g.fontBtn = MakeFont(14, FW_MEDIUM, L"Segoe UI");
+        g.fontLabel = MakeFont(12, FW_NORMAL, L"Segoe UI");
+        g.fontMono = MakeFont(13, FW_NORMAL, L"Consolas", true);
         BOOL dark = TRUE;
         DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
         COLORREF caption = COL_BG;
@@ -904,8 +1027,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         DragAcceptFiles(hwnd, TRUE);
         g.output = DesktopGameDumpW();
-        AppendLog(L"Drop GameAssembly.dll and global-metadata.dat, then Start Dump.");
-        AppendLog(L"Use Set Folder to pick output. Toggle chips control what gets written.");
+        AppendLog(L"Drop GameAssembly.dll and global-metadata.dat, then Start dump.");
+        AppendLog(L"Use Set folder to pick the output. Chips choose what gets written.");
         AppendLog(L"Default output: " + g.output);
         StartUpdateCheck(true);
         return 0;
@@ -943,52 +1066,40 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
+    case WM_LBUTTONDOWN:
+        g.focusVisible = false;
+        SetFocus(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
     case WM_LBUTTONUP: {
-        int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
-        int id = HitTest(x, y);
-        switch (id) {
-        case ID_BTN_DUMP: StartDump(); break;
-        case ID_BTN_UPDATE: StartUpdateCheck(true); break;
-        case ID_BTN_SET_OUT:
-        case ID_OUT_PATH:
-            PickOutputFolder();
-            break;
-        case ID_BTN_OPEN_OUT: {
-            if (g.output.empty()) g.output = DesktopGameDumpW();
-            fs::create_directories(g.output);
-            ShellExecuteW(hwnd, L"open", g.output.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            break;
-        }
-        case ID_BTN_BROWSE_ASM: {
-            const bool folder = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            auto f = folder ? OpenFolderDialog(hwnd, L"Select game folder") : OpenFileDialog(hwnd, true);
-            if (!f.empty()) AssignDroppedPath(f, true);
-            InvalidateRect(hwnd, nullptr, FALSE);
-            break;
-        }
-        case ID_BTN_BROWSE_META: {
-            const bool folder = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            auto f = folder ? OpenFolderDialog(hwnd, L"Select game folder") : OpenFileDialog(hwnd, false);
-            if (!f.empty()) AssignDroppedPath(f, false);
-            InvalidateRect(hwnd, nullptr, FALSE);
-            break;
-        }
-        default: {
-            if (bool* flag = OptFlag(id)) {
-                *flag = !*flag;
-                // Keep at least one emit format on (Unity/System is not an emit).
-                if (!IsFilterOnlyOpt(id) && !AnyEmitEnabled()) {
-                    *flag = true;
-                    AppendLog(L"[!] keep at least one output format enabled");
-                }
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            break;
-        }
+        const int id = HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        if (id) {
+            g.focusId = FocusIndexOf(id) >= 0 ? id : g.focusId;
+            Activate(hwnd, id);
         }
         return 0;
     }
-    case WM_DROPFILES: {
+    case WM_KEYDOWN: {
+        // Tab / arrows move the ring; Space or Enter activates it.
+        const bool repeat = (lParam & 0x40000000) != 0;
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        switch (wParam) {
+        case VK_TAB: MoveFocus(shift ? -1 : 1); return 0;
+        case VK_RIGHT: case VK_DOWN: MoveFocus(1); return 0;
+        case VK_LEFT: case VK_UP: MoveFocus(-1); return 0;
+        case VK_SPACE:
+        case VK_RETURN:
+            if (!repeat && g.focusVisible && g.focusId) Activate(hwnd, g.focusId);
+            return 0;
+        case VK_ESCAPE:
+            g.focusVisible = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        break;
+    }
+    case WM_GETDLGCODE:
+        return DLGC_WANTALLKEYS;    case WM_DROPFILES: {
         HDROP drop = (HDROP)wParam;
         POINT pt{};
         DragQueryPoint(drop, &pt);
@@ -1045,7 +1156,7 @@ int RunGui(HINSTANCE instance) {
     RegisterClassExW(&wc);
 
     const int width = 920;
-    const int height = 760;
+    const int height = 820;
     HWND hwnd = CreateWindowExW(
         WS_EX_ACCEPTFILES,
         wc.lpszClassName,
@@ -1056,9 +1167,16 @@ int RunGui(HINSTANCE instance) {
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
+    SetFocus(hwnd);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        // The read-only console would swallow Tab; hand it back to the window.
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && msg.hwnd == g.logEdit) {
+            SetFocus(g.hwnd);
+            SendMessageW(g.hwnd, WM_KEYDOWN, VK_TAB, 0);
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
