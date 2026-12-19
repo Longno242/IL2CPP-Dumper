@@ -21,6 +21,7 @@
 #include "dump_config.h"
 #include "gui.h"
 #include "version.h"
+#include "../shared/dump_util.h"
 
 namespace fs = std::filesystem;
 
@@ -53,12 +54,14 @@ static void PrintUsage(const char* argv0) {
         << "IL2CPP Dumper v" << DUMPER_VERSION << " (static / offline)\n"
         << "Usage:\n"
         << "  " << argv0 << "                         (open GUI)\n"
-        << "  " << argv0 << " --cli <GameAssembly.dll> <global-metadata.dat> [output-dir] [--bodies] [--unity]\n"
-        << "  " << argv0 << " --cli <game-folder> [output-dir] [--bodies] [--unity]\n"
+        << "  " << argv0 << " --cli <GameAssembly.dll> <global-metadata.dat> [output-dir] [--bodies] [--unity] [--log file]\n"
+        << "  " << argv0 << " --cli <game-folder> [output-dir] [--bodies] [--unity] [--log file]\n"
         << "  " << argv0 << " --gui\n"
         << "Options:\n"
-        << "  --bodies   include capped native method bytes (bodyHex) in JSON\n"
-        << "  --unity    include UnityEngine / System / mscorlib images\n";
+        << "  --bodies     include capped native method bytes (bodyHex) in JSON\n"
+        << "  --unity      include UnityEngine / System / mscorlib images\n"
+        << "  --log <file> write console output to a file\n"
+        << "Default output is Desktop\\GameDump\\<game>-<timestamp>. An explicit output-dir is used as-is.\n";
 }
 
 static std::string SelfExeName() {
@@ -161,6 +164,7 @@ static int RunCli(int argc, wchar_t** argv) {
 
     bool wantBodies = false;
     bool wantUnity = false;
+    bool outputWasGiven = false;
     for (int i = start; i < argc; ++i) {
         const std::wstring arg = argv[i];
         if (arg == L"--bodies") { wantBodies = true; continue; }
@@ -183,9 +187,11 @@ static int RunCli(int argc, wchar_t** argv) {
                     metadata = m.string();
                 } else if (output.empty()) {
                     output = fs::absolute(p).string();
+                    outputWasGiven = true;
                 }
             } else if (output.empty()) {
                 output = fs::absolute(p).string();
+                outputWasGiven = true;
             }
         } else if (fs::is_regular_file(p)) {
             if (IsMetadataFile(p)) metadata = p.string();
@@ -194,6 +200,7 @@ static int RunCli(int argc, wchar_t** argv) {
         } else if (!fs::exists(p) && output.empty()) {
             // Not an existing input: treat it as the (to-be-created) output directory.
             output = fs::absolute(p).string();
+            outputWasGiven = true;
         }
     }
 
@@ -205,17 +212,28 @@ static int RunCli(int argc, wchar_t** argv) {
         std::cerr << "[!] missing input file(s)\n";
         return 1;
     }
+    const std::string game = dump_util::GameNameFromAssemblyPath(assembly);
     if (output.empty()) output = DesktopGameDump();
+    if (!outputWasGiven) {
+        output = dump_util::MakeStampedDumpDir(output, game);
+    }
 
+    std::cout << "[*] game     : " << game << "\n";
     std::cout << "[*] assembly : " << assembly << "\n";
     std::cout << "[*] metadata : " << metadata << "\n";
     std::cout << "[*] output   : " << output << "\n";
+    const std::string archHint = dump_util::ArchHint(assembly);
+    if (!archHint.empty()) std::cout << "[*] " << archHint << "\n";
 
     DumpConfig cfg;
     cfg.emit_method_bodies = wantBodies;
     cfg.include_unity_engine = wantUnity;
     if (wantBodies) std::cout << "[*] native method bodies: on\n";
     if (wantUnity) std::cout << "[*] unity/system images: included\n";
+    if (cfg.emit_diff && !outputWasGiven) {
+        dump_util::SeedPreviousIndex(fs::path(output).parent_path().string(), game, output,
+                                     [](const std::string& m) { std::cout << m << "\n"; });
+    }
     const bool ok = GameDumper::DumpFromFiles(assembly, metadata, output, cfg);
     if (!ok) {
         std::cerr << "[!] dump failed\n";

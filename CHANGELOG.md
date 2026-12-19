@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here.
 
+## [v1.5.2] - 2026-12-19
+
+### Fixed
+- **Metadata v38/v39 (static)** — compact index widths now match Il2CppDumper. Only TypeIndex / TypeDefinitionIndex / GenericContainerIndex (and ParameterIndex on v39) are narrowed from table counts; field/method/event/property/nested stay 4-byte until Unity’s later metadata versions. Nested and interface index arrays use the on-disk element size. This unblocks games that failed with `could not derive index widths` (e.g. typeDef=76, method=30, image=36).
+- **v104+ header skip** — `typeInlineArrays` and v111 `methodSignatures` section headers are skipped so later Unity 6 metadata does not desync the remaining tables.
+- **Encrypted metadata message** — bad magic now says the file is encrypted/packed and to use the runtime DLL, instead of “bad sanity”.
+
+### Added
+- **GUI** — Copy and Clear on the console; last assembly, metadata, output folder, and chips are restored next launch.
+- **Dump folders** — each dump goes to `<output>\<Game>-YYYY-MM-DD-HHmm` so titles do not overwrite each other. Diff still compares against the previous dump of the same game. CLI uses this when you omit output-dir.
+- **Dump summary** — game name, metadata version, image/class/method counts, output path, elapsed time.
+- **Arch hint** — logs whether GameAssembly is x86 or x64 vs this exe (static dump still works either way; inject the matching DLL).
+- **GitHub report** — if a dump cannot be recovered (encrypted metadata after trying the DLL, or the runtime DLL itself fails), the log names the **game** and a pre-filled issue URL. The runtime DLL also opens that GitHub form in the browser.
+- **CLI** — `--help` lists `--log`. Runtime DLL: `IL2CPP_DUMP_DIR` overrides the Desktop\GameDump base.
+
 ## [v1.5.1] - 2026-12-14
 
 ### Changed

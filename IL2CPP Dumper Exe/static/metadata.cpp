@@ -2,6 +2,7 @@
 #include "metadata.h"
 #include <stdexcept>
 #include <sstream>
+#include <iomanip>
 
 namespace static_dump {
 namespace {
@@ -126,19 +127,6 @@ void LoadGenericTables(Metadata& meta, uint32_t containersOff, int32_t container
 
 } // namespace
 
-int Metadata::indexWidthFromCount(int count) const {
-    if (count < 0) count = 0;
-    if (count <= 0xFF) return 1;
-    if (count <= 0xFFFF) return 2;
-    return 4;
-}
-
-int32_t Metadata::ReadIndex(int width) {
-    if (width == 1) return static_cast<int32_t>(stream.ReadU8());
-    if (width == 2) return static_cast<int32_t>(stream.ReadU16());
-    return stream.ReadI32();
-}
-
 ImageDef Metadata::ReadImageDef() {
     ImageDef d;
     d.nameIndex = stream.ReadU32();
@@ -249,7 +237,11 @@ void Metadata::DetectAndLoad() {
     stream.Seek(0);
     const uint32_t sanity = stream.ReadU32();
     if (sanity != kMetadataMagic) {
-        throw std::runtime_error("not a valid global-metadata.dat (bad sanity)");
+        std::ostringstream os;
+        os << "global-metadata.dat is encrypted or is not IL2CPP metadata (bad magic 0x"
+           << std::hex << sanity << std::dec
+           << "). The static EXE cannot dump this file — inject the runtime DLL into the running game.";
+        throw std::runtime_error(os.str());
     }
     const int32_t rawVersion = stream.ReadI32();
     if (rawVersion < 16 || rawVersion > 200) {
@@ -606,6 +598,99 @@ void Metadata::LoadTablesClassic(uint32_t imagesOff, int32_t imagesSize,
     }
 }
 
+namespace {
+
+// Matches Il2CppDumper GetIndexSize: count < byte.MaxValue → 1, count < ushort.MaxValue → 2.
+int IndexSizeFromCount(int count) {
+    if (count < 255) return 1;
+    if (count < 65535) return 2;
+    return 4;
+}
+
+int SectionStride(const SectionMeta& s) {
+    if (s.count <= 0 || s.sectionSize <= 0 || s.sectionSize % s.count != 0) return 0;
+    return s.sectionSize / s.count;
+}
+
+} // namespace
+
+int32_t Metadata::ReadMetadataIndex(BinaryStream& s, int width) {
+    if (width == 1) {
+        const uint8_t v = s.ReadU8();
+        return v == 0xFF ? -1 : static_cast<int32_t>(v);
+    }
+    if (width == 2) {
+        const uint16_t v = s.ReadU16();
+        return v == 0xFFFF ? -1 : static_cast<int32_t>(v);
+    }
+    return s.ReadI32();
+}
+
+std::vector<int32_t> Metadata::ReadMetadataIndexArray(BinaryStream& s,
+                                                      const SectionMeta& sec,
+                                                      int defaultWidth) {
+    std::vector<int32_t> out;
+    if (sec.count <= 0) return out;
+    int width = defaultWidth;
+    const int stride = SectionStride(sec);
+    if (stride == 1 || stride == 2 || stride == 4) width = stride;
+    s.Seek(sec.offset);
+    out.reserve(static_cast<size_t>(sec.count));
+    for (int i = 0; i < sec.count; ++i) {
+        out.push_back(ReadMetadataIndex(s, width));
+    }
+    return out;
+}
+
+void Metadata::SetupIndexLayoutV38(const SectionMeta& typeDefinitionsSec,
+                                   const SectionMeta& methodsSec,
+                                   const SectionMeta& fieldsSec,
+                                   const SectionMeta& parametersSec,
+                                   const SectionMeta& genericContainersSec,
+                                   const SectionMeta& genericParamsSec,
+                                   const SectionMeta& interfaceOffsetsSec,
+                                   const SectionMeta& nestedSec,
+                                   const SectionMeta& eventsSec,
+                                   const SectionMeta& propertiesSec,
+                                   const SectionMeta& defaultDataSec) {
+    ix_ = {};
+    // v38 always compact-encodes TypeDefinitionIndex, GenericContainerIndex, and TypeIndex.
+    // ParameterIndex starts at v39. Field/method/event/property/nested stay 4-byte until v104–v106.
+    ix_.typeDef = IndexSizeFromCount(typeDefinitionsSec.count);
+    ix_.genericContainer = IndexSizeFromCount(genericContainersSec.count);
+
+    const int pairStride = SectionStride(interfaceOffsetsSec);
+    switch (pairStride) {
+        case 8: ix_.typeIndex = 4; break;
+        case 6: ix_.typeIndex = 2; break;
+        case 5: ix_.typeIndex = 1; break;
+        default: {
+            ix_.typeIndex = 4;
+            const int fieldStride = SectionStride(fieldsSec);
+            const int tokenBytes = (version >= 110.0) ? 0 : 4;
+            if (fieldStride > 0) {
+                const int inferred = fieldStride - 4 - tokenBytes;
+                if (inferred == 1 || inferred == 2 || inferred == 4) ix_.typeIndex = inferred;
+            }
+            break;
+        }
+    }
+
+    if (version >= 39.0) ix_.parameter = IndexSizeFromCount(parametersSec.count);
+    if (version >= 104.0) {
+        ix_.eventIndex = IndexSizeFromCount(eventsSec.count);
+        ix_.interfaces = IndexSizeFromCount(interfaceOffsetsSec.count);
+        ix_.nested = IndexSizeFromCount(nestedSec.count);
+        ix_.property = IndexSizeFromCount(propertiesSec.count);
+    }
+    if (version >= 105.0) ix_.method = IndexSizeFromCount(methodsSec.count);
+    if (version >= 106.0) {
+        ix_.genericParameter = IndexSizeFromCount(genericParamsSec.count);
+        ix_.field = IndexSizeFromCount(fieldsSec.count);
+        ix_.defaultValueData = IndexSizeFromCount(defaultDataSec.count);
+    }
+}
+
 void Metadata::ReadHeaderV38() {
     stream.Seek(0);
     stream.ReadU32();
@@ -622,8 +707,9 @@ void Metadata::ReadHeaderV38() {
     const SectionMeta stringLiteralsSec = readSection();
     const SectionMeta stringLiteralDataSec = readSection();
     const SectionMeta stringsSec = readSection();
-    readSection(); // events
-    readSection(); // properties
+    const SectionMeta eventsSec = readSection();
+    const SectionMeta propertiesSec = readSection();
+    if (version >= 111.0) readSection(); // methodSignatures
     const SectionMeta methodsSec = readSection();
     readSection(); // parameterDefaultValues
     const SectionMeta fieldDefaultValuesSec = readSection();
@@ -637,8 +723,9 @@ void Metadata::ReadHeaderV38() {
     const SectionMeta nestedSec = readSection();
     const SectionMeta interfacesSec = readSection();
     readSection(); // vtableMethods
-    readSection(); // interfaceOffsets
+    const SectionMeta interfaceOffsetsSec = readSection();
     const SectionMeta typeDefinitionsSec = readSection();
+    if (version >= 104.0) readSection(); // typeInlineArrays
     const SectionMeta imagesSec = readSection();
     readSection(); // assemblies
     readSection(); // fieldRefs
@@ -653,7 +740,6 @@ void Metadata::ReadHeaderV38() {
 
     {
         const size_t fileLen = stream.Length();
-        // minStride = smallest possible record size; count*minStride must fit in the section.
         auto checkSec = [&](const SectionMeta& s, const char* what, uint64_t minStride) {
             const bool bad =
                 s.count < 0 || s.sectionSize < 0 ||
@@ -669,102 +755,99 @@ void Metadata::ReadHeaderV38() {
         };
         checkSec(stringLiteralsSec, "stringLiterals", 4);
         checkSec(stringsSec, "strings", 0);
-        checkSec(methodsSec, "methods", 28);
-        checkSec(fieldDefaultValuesSec, "fieldDefaultValues", 9);
-        checkSec(parametersSec, "parameters", 9);
-        checkSec(fieldsSec, "fields", 9);
+        checkSec(methodsSec, "methods", 16);
+        checkSec(fieldDefaultValuesSec, "fieldDefaultValues", 3);
+        checkSec(parametersSec, "parameters", 4);
+        checkSec(fieldsSec, "fields", 5);
         checkSec(nestedSec, "nestedTypes", 1);
         checkSec(interfacesSec, "interfaces", 1);
-        checkSec(typeDefinitionsSec, "typeDefinitions", 76);
-        checkSec(imagesSec, "images", 36);
+        checkSec(typeDefinitionsSec, "typeDefinitions", 40);
+        checkSec(imagesSec, "images", 28);
+        checkSec(genericContainersSec, "genericContainers", 8);
+        checkSec(genericParamsSec, "genericParameters", 13);
     }
+
+    SetupIndexLayoutV38(typeDefinitionsSec, methodsSec, fieldsSec, parametersSec,
+                        genericContainersSec, genericParamsSec, interfaceOffsetsSec,
+                        nestedSec, eventsSec, propertiesSec, defaultDataSec);
 
     stringOffset = stringsSec.offset;
     defaultValueDataOffset = defaultDataSec.offset;
     stringLiteralDataOffset = stringLiteralDataSec.offset;
 
-    // v38+ stores some indices (TypeDefinitionIndex, GenericContainerIndex, ...) in the
-    // smallest integer that fits their table, so record sizes vary per game. Section
-    // size / count gives the exact record size; the widths are solved from it and every
-    // table is re-checked against its stride after the first record.
-    auto strideOf = [](const SectionMeta& s) -> int {
-        if (s.count <= 0 || s.sectionSize <= 0 || s.sectionSize % s.count != 0) return 0;
-        return s.sectionSize / s.count;
-    };
-    auto validWidth = [](int w) { return w == 1 || w == 2 || w == 4; };
-    auto layoutError = [&](const char* what) {
+    const auto& ix = ix_;
+    const int typeTokenBytes = (version >= 110.0) ? 0 : 4;
+
+    auto layoutError = [&](const char* what, size_t got, int want) {
         std::ostringstream os;
         os << "unsupported v" << static_cast<int>(version) << " metadata layout: " << what
-           << " (record sizes: typeDef=" << strideOf(typeDefinitionsSec)
-           << " method=" << strideOf(methodsSec)
-           << " image=" << strideOf(imagesSec)
-           << " genericParam=" << strideOf(genericParamsSec) << ")";
+           << " (read " << got << " expected " << want
+           << "; widths: typeIndex=" << ix.typeIndex
+           << " typeDef=" << ix.typeDef
+           << " gc=" << ix.genericContainer
+           << " param=" << ix.parameter
+           << " field=" << ix.field
+           << " method=" << ix.method << ")";
         throw std::runtime_error(os.str());
     };
 
-    // typeDef: 80 bytes of fixed fields + the GenericContainerIndex.
-    const int gcW = strideOf(typeDefinitionsSec) - 80;
-    // method: 28 fixed + declaringType (TypeDefinitionIndex) + genericContainer.
-    const int tdW = strideOf(methodsSec) - 28 - gcW;
-    // image: 32 fixed + typeStart (TypeDefinitionIndex) + exportedTypeStart.
-    const int exW = strideOf(imagesSec) - 32 - tdW;
-    // genericParameter: owner(GenericContainerIndex) + name 4 + constraintsStart + 6.
-    const int gpW = genericParamsSec.count > 0 ? strideOf(genericParamsSec) - 10 - gcW : 2;
-    if (!validWidth(gcW) || !validWidth(tdW) || !validWidth(exW) || (genericParamsSec.count > 0 && !validWidth(gpW)))
-        layoutError("could not derive index widths");
-
-    // Compact indices store -1 as all ones in their own width.
-    auto readCompact = [&](int width) -> int32_t {
-        if (width == 1) { const uint8_t v = stream.ReadU8(); return v == 0xFF ? -1 : v; }
-        if (width == 2) { const uint16_t v = stream.ReadU16(); return v == 0xFFFF ? -1 : v; }
-        return stream.ReadI32();
-    };
-    auto checkStride = [&](const SectionMeta& sec, const char* what, size_t startPos) {
-        const int stride = strideOf(sec);
-        if (stride && stream.Position - startPos != static_cast<size_t>(stride)) layoutError(what);
+    auto finishRecord = [&](size_t start, int stride, const char* what, int recordIndex) {
+        if (stride <= 0) return;
+        const size_t consumed = stream.Position - start;
+        if (consumed > static_cast<size_t>(stride)) {
+            layoutError(what, consumed, stride);
+        }
+        // v38/v39 records have no trailing fields; a short read means the widths are wrong.
+        if (recordIndex == 0 && consumed != static_cast<size_t>(stride) && version < 104.0) {
+            layoutError(what, consumed, stride);
+        }
+        stream.Seek(start + static_cast<size_t>(stride));
     };
 
     images.clear();
-    images.reserve(imagesSec.count);
+    images.reserve(static_cast<size_t>(imagesSec.count));
     stream.Seek(imagesSec.offset);
+    const int imageStride = SectionStride(imagesSec);
     for (int i = 0; i < imagesSec.count; ++i) {
         const size_t pos = stream.Position;
         ImageDef d;
         d.nameIndex = stream.ReadU32();
         d.assemblyIndex = stream.ReadI32();
-        d.typeStart = readCompact(tdW);
+        d.typeStart = ReadMetadataIndex(stream, ix.typeDef);
         d.typeCount = stream.ReadU32();
-        d.exportedTypeStart = readCompact(exW);
+        d.exportedTypeStart = ReadMetadataIndex(stream, ix.typeDef);
         d.exportedTypeCount = stream.ReadU32();
-        d.entryPointIndex = stream.ReadI32();
+        d.entryPointIndex = ReadMetadataIndex(stream, ix.method);
         d.token = stream.ReadU32();
         d.customAttributeStart = stream.ReadI32();
         d.customAttributeCount = stream.ReadU32();
-        if (i == 0) checkStride(imagesSec, "image", pos);
+        finishRecord(pos, imageStride, "image", i);
         images.push_back(d);
     }
 
     typeDefs.clear();
-    typeDefs.reserve(typeDefinitionsSec.count);
+    typeDefs.reserve(static_cast<size_t>(typeDefinitionsSec.count));
     stream.Seek(typeDefinitionsSec.offset);
+    const int typeStride = SectionStride(typeDefinitionsSec);
     for (int i = 0; i < typeDefinitionsSec.count; ++i) {
         const size_t pos = stream.Position;
         TypeDef d;
         d.nameIndex = stream.ReadU32();
         d.namespaceIndex = stream.ReadU32();
-        d.byvalTypeIndex = stream.ReadI32();
-        d.declaringTypeIndex = stream.ReadI32();
-        d.parentIndex = stream.ReadI32();
-        d.genericContainerIndex = readCompact(gcW);
+        d.byvalTypeIndex = ReadMetadataIndex(stream, ix.typeIndex);
+        d.declaringTypeIndex = ReadMetadataIndex(stream, ix.typeIndex);
+        d.parentIndex = ReadMetadataIndex(stream, ix.typeIndex);
+        d.elementTypeIndex = -1;
+        d.genericContainerIndex = ReadMetadataIndex(stream, ix.genericContainer);
         d.flags = stream.ReadU32();
-        d.fieldStart = stream.ReadI32();
-        d.methodStart = stream.ReadI32();
-        stream.ReadI32(); // eventStart
-        stream.ReadI32(); // propertyStart
-        d.nestedTypesStart = stream.ReadI32();
-        d.interfacesStart = stream.ReadI32();
+        d.fieldStart = ReadMetadataIndex(stream, ix.field);
+        d.methodStart = ReadMetadataIndex(stream, ix.method);
+        ReadMetadataIndex(stream, ix.eventIndex);
+        ReadMetadataIndex(stream, ix.property);
+        d.nestedTypesStart = ReadMetadataIndex(stream, ix.nested);
+        d.interfacesStart = ReadMetadataIndex(stream, ix.interfaces);
         stream.ReadI32(); // vtableStart
-        stream.ReadI32(); // interfaceOffsetsStart
+        ReadMetadataIndex(stream, ix.interfaces); // interfaceOffsetsStart
         d.method_count = stream.ReadU16();
         stream.ReadU16(); // property_count
         d.field_count = stream.ReadU16();
@@ -774,75 +857,90 @@ void Metadata::ReadHeaderV38() {
         d.interfaces_count = stream.ReadU16();
         stream.ReadU16(); // interface_offsets_count
         d.bitfield = stream.ReadU32();
-        d.token = stream.ReadU32();
-        if (i == 0) checkStride(typeDefinitionsSec, "typeDefinition", pos);
+        d.token = typeTokenBytes ? stream.ReadU32() : 0;
+        finishRecord(pos, typeStride, "typeDefinition", i);
         typeDefs.push_back(d);
     }
 
     methodDefs.clear();
-    methodDefs.reserve(methodsSec.count);
+    methodDefs.reserve(static_cast<size_t>(methodsSec.count));
     stream.Seek(methodsSec.offset);
+    const int methodStride = SectionStride(methodsSec);
     for (int i = 0; i < methodsSec.count; ++i) {
         const size_t pos = stream.Position;
         MethodDef d;
         d.nameIndex = stream.ReadU32();
-        d.declaringType = readCompact(tdW);
-        d.returnType = stream.ReadI32();
-        stream.ReadI32(); // returnParameterToken
-        d.parameterStart = stream.ReadI32();
-        d.genericContainerIndex = readCompact(gcW);
-        d.token = stream.ReadU32();
-        d.flags = stream.ReadU16();
-        d.iflags = stream.ReadU16();
-        d.slot = stream.ReadU16();
-        d.parameterCount = stream.ReadU16();
-        if (i == 0) checkStride(methodsSec, "method", pos);
+        d.declaringType = ReadMetadataIndex(stream, ix.typeDef);
+        if (version >= 111.0) {
+            d.parameterStart = ReadMetadataIndex(stream, ix.parameter);
+            d.genericContainerIndex = ReadMetadataIndex(stream, ix.genericContainer);
+            d.flags = stream.ReadU16();
+            d.iflags = stream.ReadU16();
+            d.slot = stream.ReadU16();
+            stream.ReadI32(); // signatureOffset
+        } else {
+            d.returnType = ReadMetadataIndex(stream, ix.typeIndex);
+            stream.ReadI32(); // returnParameterToken
+            d.parameterStart = ReadMetadataIndex(stream, ix.parameter);
+            d.genericContainerIndex = ReadMetadataIndex(stream, ix.genericContainer);
+            d.token = typeTokenBytes ? stream.ReadU32() : 0;
+            d.flags = stream.ReadU16();
+            d.iflags = stream.ReadU16();
+            d.slot = stream.ReadU16();
+            d.parameterCount = stream.ReadU16();
+        }
+        finishRecord(pos, methodStride, "method", i);
         methodDefs.push_back(d);
     }
 
     fieldDefs.clear();
-    fieldDefs.reserve(fieldsSec.count);
+    fieldDefs.reserve(static_cast<size_t>(fieldsSec.count));
     stream.Seek(fieldsSec.offset);
+    const int fieldStride = SectionStride(fieldsSec);
     for (int i = 0; i < fieldsSec.count; ++i) {
+        const size_t pos = stream.Position;
         FieldDef d;
         d.nameIndex = stream.ReadU32();
-        d.typeIndex = stream.ReadI32();
-        d.token = stream.ReadU32();
+        d.typeIndex = ReadMetadataIndex(stream, ix.typeIndex);
+        d.token = typeTokenBytes ? stream.ReadU32() : 0;
+        finishRecord(pos, fieldStride, "field", i);
         fieldDefs.push_back(d);
     }
 
     parameterDefs.clear();
-    parameterDefs.reserve(parametersSec.count);
+    parameterDefs.reserve(static_cast<size_t>(parametersSec.count));
     stream.Seek(parametersSec.offset);
+    const int paramStride = SectionStride(parametersSec);
     for (int i = 0; i < parametersSec.count; ++i) {
+        const size_t pos = stream.Position;
         ParamDef d;
         d.nameIndex = stream.ReadU32();
-        d.token = stream.ReadU32();
-        d.typeIndex = stream.ReadI32();
+        if (version < 111.0) {
+            d.token = stream.ReadU32();
+            d.typeIndex = ReadMetadataIndex(stream, ix.typeIndex);
+        }
+        finishRecord(pos, paramStride, "parameter", i);
         parameterDefs.push_back(d);
     }
 
-    nestedTypeIndices.clear();
-    stream.Seek(nestedSec.offset);
-    for (int i = 0; i < nestedSec.count; ++i) nestedTypeIndices.push_back(stream.ReadI32());
-
-    interfaceIndices.clear();
-    stream.Seek(interfacesSec.offset);
-    for (int i = 0; i < interfacesSec.count; ++i) interfaceIndices.push_back(stream.ReadI32());
+    nestedTypeIndices = ReadMetadataIndexArray(stream, nestedSec, ix.typeDef);
+    interfaceIndices = ReadMetadataIndexArray(stream, interfacesSec, ix.typeIndex);
 
     fieldDefaultValues.clear();
     fieldDefaultByIndex.clear();
     stream.Seek(fieldDefaultValuesSec.offset);
+    const int fdvStride = SectionStride(fieldDefaultValuesSec);
     for (int i = 0; i < fieldDefaultValuesSec.count; ++i) {
+        const size_t pos = stream.Position;
         FieldDefaultValue v;
-        v.fieldIndex = stream.ReadI32();
-        v.typeIndex = stream.ReadI32();
-        v.dataIndex = stream.ReadI32();
+        v.fieldIndex = ReadMetadataIndex(stream, ix.field);
+        v.typeIndex = ReadMetadataIndex(stream, ix.typeIndex);
+        v.dataIndex = ReadMetadataIndex(stream, ix.defaultValueData);
+        finishRecord(pos, fdvStride, "fieldDefaultValue", i);
         fieldDefaultValues.push_back(v);
         fieldDefaultByIndex[v.fieldIndex] = v;
     }
 
-    // String literals: one offset per literal plus a trailing sentinel; length = next - this.
     stringLiterals.clear();
     stream.Seek(stringLiteralsSec.offset);
     for (int i = 0; i < stringLiteralsSec.count; ++i) {
@@ -855,10 +953,52 @@ void Metadata::ReadHeaderV38() {
         const int32_t len = stringLiterals[i + 1].dataIndex - stringLiterals[i].dataIndex;
         stringLiterals[i].length = len > 0 ? static_cast<uint32_t>(len) : 0;
     }
-    if (!stringLiterals.empty()) stringLiterals.pop_back(); // sentinel
+    if (!stringLiterals.empty()) stringLiterals.pop_back(); // trailing sentinel
 
-    // Generic parameters have a 14-byte record here: owner and constraintsStart are compact.
-    LoadGenericTables(*this, genericContainersSec.offset, genericContainersSec.sectionSize,
-                      genericParamsSec.offset, genericParamsSec.sectionSize, gcW, gpW);
+    genericContainers.clear();
+    genericParameters.clear();
+    const int gcStride = SectionStride(genericContainersSec);
+    if (genericContainersSec.count > 0 && gcStride > 0) {
+        genericContainers.reserve(static_cast<size_t>(genericContainersSec.count));
+        stream.Seek(genericContainersSec.offset);
+        for (int i = 0; i < genericContainersSec.count; ++i) {
+            const size_t pos = stream.Position;
+            GenericContainer gc;
+            gc.ownerIndex = stream.ReadI32();
+            if (version >= 106.0) {
+                gc.type_argc = stream.ReadU16();
+                gc.is_method = stream.ReadU8();
+                const int prefix = 7;
+                const int tail = ix.genericParameter;
+                if (gcStride > prefix + tail) {
+                    stream.Seek(pos + static_cast<size_t>(gcStride - tail));
+                }
+            } else {
+                gc.type_argc = stream.ReadI32();
+                gc.is_method = stream.ReadI32();
+            }
+            gc.genericParameterStart = ReadMetadataIndex(stream, ix.genericParameter);
+            finishRecord(pos, gcStride, "genericContainer", i);
+            genericContainers.push_back(gc);
+        }
+    }
+
+    const int gpStride = SectionStride(genericParamsSec);
+    if (genericParamsSec.count > 0 && gpStride > 0) {
+        genericParameters.reserve(static_cast<size_t>(genericParamsSec.count));
+        stream.Seek(genericParamsSec.offset);
+        for (int i = 0; i < genericParamsSec.count; ++i) {
+            const size_t pos = stream.Position;
+            GenericParameter gp;
+            gp.ownerIndex = ReadMetadataIndex(stream, ix.genericContainer);
+            gp.nameIndex = stream.ReadU32();
+            gp.constraintsStart = stream.ReadI16();
+            gp.constraintsCount = stream.ReadI16();
+            gp.num = stream.ReadU16();
+            gp.flags = stream.ReadU16();
+            finishRecord(pos, gpStride, "genericParameter", i);
+            genericParameters.push_back(gp);
+        }
+    }
 }
 } // namespace static_dump

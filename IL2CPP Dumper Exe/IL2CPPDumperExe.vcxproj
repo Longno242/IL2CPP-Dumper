@@ -159,6 +159,7 @@
     <ClInclude Include="gui.h" />
     <ClInclude Include="updater.h" />
     <ClInclude Include="version.h" />
+    <ClInclude Include="..\shared\dump_util.h" />
     <ClInclude Include="static\binary_stream.h" />
     <ClInclude Include="static\metadata.h" />
     <ClInclude Include="static\il2cpp_binary.h" />

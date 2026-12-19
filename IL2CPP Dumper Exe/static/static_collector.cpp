@@ -472,7 +472,8 @@ bool Collect(const std::string& assembly_path,
         if (meta.version > 39.0 && !std::getenv("IL2CPP_DUMPER_ALLOW_NEWER")) {
             // Layouts newer than v39 are unverified; fail fast instead of producing a broken dump.
             error_out = "metadata v" + std::to_string(static_cast<int>(meta.version)) +
-                        " is not supported by the static dumper yet - use the runtime DLL instead";
+                        " is not supported by the static dumper yet — inject the runtime DLL. "
+                        "If the DLL also fails, open a GitHub issue and name the game.";
             return false;
         }
         say("[*] types=" + std::to_string(meta.typeDefs.size()) +

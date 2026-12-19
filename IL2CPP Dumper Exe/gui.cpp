@@ -11,6 +11,7 @@
 #include "dump_config.h"
 #include "updater.h"
 #include "version.h"
+#include "../shared/dump_util.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -24,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -96,6 +98,8 @@ enum : int {
     ID_OPT_DIFF,
     ID_OPT_BODIES,
     ID_LOG,
+    ID_BTN_COPY_LOG,
+    ID_BTN_CLEAR_LOG,
 };
 
 enum : UINT {
@@ -117,12 +121,14 @@ struct Ui {
     std::wstring assembly;
     std::wstring metadata;
     std::wstring output;
+    std::wstring lastDump;      // last stamped dump folder (Open uses this)
 
     RECT rcAsm{}, rcMeta{}, rcDump{}, rcUpdate{}, rcSetOut{}, rcOpenOut{};
     RECT rcBrowseAsm{}, rcBrowseMeta{};
     RECT rcOutPath{}, rcOpts{};
     RECT rcOpt[kOptCount]{};
     RECT rcLogFrame{};
+    RECT rcCopyLog{}, rcClearLog{};
 
     DumpConfig cfg{};
 
@@ -223,6 +229,89 @@ std::wstring DesktopGameDumpW() {
     return L"C:\\GameDump";
 }
 
+fs::path SettingsPath() {
+    wchar_t appdata[MAX_PATH]{};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appdata))) {
+        return {};
+    }
+    return fs::path(appdata) / L"IL2CPP-Dumper" / L"settings.ini";
+}
+
+void SaveSettings() {
+    const fs::path path = SettingsPath();
+    if (path.empty()) return;
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    std::ofstream out(path);
+    if (!out) return;
+    auto yn = [](bool v) { return v ? "1" : "0"; };
+    out << "assembly=" << WideToUtf8(g.assembly) << "\n";
+    out << "metadata=" << WideToUtf8(g.metadata) << "\n";
+    out << "output=" << WideToUtf8(g.output) << "\n";
+    out << "unity=" << yn(g.cfg.include_unity_engine) << "\n";
+    out << "cpp=" << yn(g.cfg.emit_cpp) << "\n";
+    out << "cs=" << yn(g.cfg.emit_cs) << "\n";
+    out << "rs=" << yn(g.cfg.emit_rs) << "\n";
+    out << "py=" << yn(g.cfg.emit_py) << "\n";
+    out << "json=" << yn(g.cfg.emit_json) << "\n";
+    out << "index=" << yn(g.cfg.emit_index) << "\n";
+    out << "images=" << yn(g.cfg.emit_images) << "\n";
+    out << "scripts=" << yn(g.cfg.emit_scripts) << "\n";
+    out << "stubs=" << yn(g.cfg.emit_stubs) << "\n";
+    out << "strings=" << yn(g.cfg.emit_strings) << "\n";
+    out << "diff=" << yn(g.cfg.emit_diff) << "\n";
+    out << "bodies=" << yn(g.cfg.emit_method_bodies) << "\n";
+}
+
+bool ParseBool(const std::string& v) {
+    return v == "1" || v == "true" || v == "yes" || v == "on";
+}
+
+void LoadSettings() {
+    const fs::path path = SettingsPath();
+    if (path.empty()) return;
+    std::ifstream in(path);
+    if (!in) return;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = line.substr(0, eq);
+        const std::string val = line.substr(eq + 1);
+        auto asPath = [&](std::wstring& dest) {
+            if (val.empty()) return;
+            std::error_code ec;
+            if (fs::exists(fs::path(val), ec)) dest = Utf8ToWide(val);
+        };
+        if (key == "assembly") asPath(g.assembly);
+        else if (key == "metadata") asPath(g.metadata);
+        else if (key == "output") {
+            if (!val.empty()) g.output = Utf8ToWide(val);
+        } else if (key == "unity") g.cfg.include_unity_engine = ParseBool(val);
+        else if (key == "cpp") g.cfg.emit_cpp = ParseBool(val);
+        else if (key == "cs") g.cfg.emit_cs = ParseBool(val);
+        else if (key == "rs") g.cfg.emit_rs = ParseBool(val);
+        else if (key == "py") g.cfg.emit_py = ParseBool(val);
+        else if (key == "json") g.cfg.emit_json = ParseBool(val);
+        else if (key == "index") g.cfg.emit_index = ParseBool(val);
+        else if (key == "images") g.cfg.emit_images = ParseBool(val);
+        else if (key == "scripts") g.cfg.emit_scripts = ParseBool(val);
+        else if (key == "stubs") g.cfg.emit_stubs = ParseBool(val);
+        else if (key == "strings") g.cfg.emit_strings = ParseBool(val);
+        else if (key == "diff") g.cfg.emit_diff = ParseBool(val);
+        else if (key == "bodies") g.cfg.emit_method_bodies = ParseBool(val);
+    }
+}
+
+void AppendLog(const std::wstring& line);
+
+void MaybeWarnArch() {
+    if (g.assembly.empty()) return;
+    const std::string hint = dump_util::ArchHint(WideToUtf8(g.assembly));
+    if (!hint.empty()) AppendLog(L"[*] " + Utf8ToWide(hint));
+}
+
 bool IsMetadataFileW(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
@@ -316,6 +405,38 @@ void FlushLogToEdit() {
     SendMessageW(g.logEdit, EM_REPLACESEL, FALSE, (LPARAM)chunk.c_str());
 }
 
+void CopyLogToClipboard() {
+    if (!g.logEdit) return;
+    FlushLogToEdit();
+    const int len = GetWindowTextLengthW(g.logEdit);
+    std::wstring text(static_cast<size_t>(len), L'\0');
+    if (len > 0) GetWindowTextW(g.logEdit, text.data(), len + 1);
+    if (!OpenClipboard(g.hwnd)) return;
+    EmptyClipboard();
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!mem) {
+        CloseClipboard();
+        return;
+    }
+    if (void* dest = GlobalLock(mem)) {
+        memcpy(dest, text.c_str(), bytes);
+        GlobalUnlock(mem);
+    }
+    SetClipboardData(CF_UNICODETEXT, mem);
+    CloseClipboard();
+    AppendLog(L"[+] copied console");
+}
+
+void ClearLog() {
+    {
+        std::lock_guard lock(g.logMu);
+        g.logPending.clear();
+    }
+    if (g.logEdit) SetWindowTextW(g.logEdit, L"");
+    AppendLog(L"[+] console cleared");
+}
+
 void Layout(HWND hwnd) {
     RECT rc{};
     GetClientRect(hwnd, &rc);
@@ -372,6 +493,13 @@ void Layout(HWND hwnd) {
 
     const int logTop = g.rcOpts.bottom + 16;
     g.rcLogFrame = { kPage, logTop, w - kPage, h - kPage };
+    const int logBtnW = 56;
+    const int logBtnH = 24;
+    const int logBtnY = logTop + 8;
+    g.rcClearLog = { w - kPage - 16 - logBtnW, logBtnY,
+                     w - kPage - 16, logBtnY + logBtnH };
+    g.rcCopyLog = { g.rcClearLog.left - 8 - logBtnW, logBtnY,
+                    g.rcClearLog.left - 8, logBtnY + logBtnH };
     if (g.logEdit) {
         const int pad = 16;
         const int labelH = 40;
@@ -451,6 +579,8 @@ int HitTest(int x, int y) {
     if (PtIn(g.rcOpenOut, x, y)) return ID_BTN_OPEN_OUT;
     if (PtIn(g.rcBrowseAsm, x, y)) return ID_BTN_BROWSE_ASM;
     if (PtIn(g.rcBrowseMeta, x, y)) return ID_BTN_BROWSE_META;
+    if (PtIn(g.rcCopyLog, x, y)) return ID_BTN_COPY_LOG;
+    if (PtIn(g.rcClearLog, x, y)) return ID_BTN_CLEAR_LOG;
     for (int i = 0; i < kOptCount; ++i) {
         if (PtIn(g.rcOpt[i], x, y)) return kOpts[i].id;
     }
@@ -586,8 +716,10 @@ void Paint(HWND hwnd) {
 
     RoundFill(mem, g.rcLogFrame, kRadiusPanel, COL_SURFACE, COL_BORDER);
     RECT logLabel = { g.rcLogFrame.left + 16, g.rcLogFrame.top + 12,
-                      g.rcLogFrame.right - 16, g.rcLogFrame.top + 32 };
+                      g.rcCopyLog.left - 12, g.rcLogFrame.top + 32 };
     DrawTextIn(mem, logLabel, L"Console", COL_MUTED, g.fontLabel, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawGhostBtn(mem, g.rcCopyLog, L"Copy", g.hover == ID_BTN_COPY_LOG, true);
+    DrawGhostBtn(mem, g.rcClearLog, L"Clear", g.hover == ID_BTN_CLEAR_LOG, true);
 
     if (g.focusVisible) {
         if (const RECT* fr = RectForId(g.focusId)) DrawFocusRing(mem, *fr);
@@ -677,6 +809,8 @@ void AssignDroppedPath(const fs::path& path, bool preferAsmSlot) {
             if (!a.empty()) g.assembly = a.wstring();
             if (!m.empty()) g.metadata = m.wstring();
             AppendLog(L"[+] resolved from folder: " + path.wstring());
+            MaybeWarnArch();
+            SaveSettings();
         } else {
             AppendLog(L"[!] could not find assembly/metadata in folder");
         }
@@ -690,6 +824,7 @@ void AssignDroppedPath(const fs::path& path, bool preferAsmSlot) {
     if (IsMetadataFileW(path) || name == L"global-metadata.dat") {
         g.metadata = path.wstring();
         AppendLog(L"[+] metadata: " + path.wstring());
+        SaveSettings();
         return;
     }
     bool looksDll = false;
@@ -700,22 +835,27 @@ void AssignDroppedPath(const fs::path& path, bool preferAsmSlot) {
     if (name == L"gameassembly.dll" || name == L"userassembly.dll" || looksDll) {
         g.assembly = path.wstring();
         AppendLog(L"[+] assembly: " + path.wstring());
+        MaybeWarnArch();
+        SaveSettings();
         return;
     }
     if (preferAsmSlot || g.assembly.empty()) {
         g.assembly = path.wstring();
         AppendLog(L"[+] assembly: " + path.wstring());
+        MaybeWarnArch();
     } else {
         g.metadata = path.wstring();
         AppendLog(L"[+] metadata: " + path.wstring());
     }
+    SaveSettings();
 }
 
 void PickOutputFolder() {
     auto f = OpenFolderDialog(g.hwnd, L"Select dump output folder");
     if (f.empty()) return;
     g.output = f;
-    AppendLog(L"[+] output folder: " + g.output);
+    AppendLog(L"[+] output folder (dumps go in a dated subfolder): " + g.output);
+    SaveSettings();
     InvalidateRect(g.hwnd, nullptr, FALSE);
 }
 
@@ -734,22 +874,36 @@ void StartDump() {
 
     std::wstring asmPath = g.assembly;
     std::wstring metaPath = g.metadata;
-    std::wstring outPath = g.output.empty() ? DesktopGameDumpW() : g.output;
-    g.output = outPath;
+    std::wstring outBase = g.output.empty() ? DesktopGameDumpW() : g.output;
+    g.output = outBase;
     DumpConfig cfg = g.cfg;
+    SaveSettings();
 
-    std::thread([asmPath, metaPath, outPath, cfg]() {
+    std::thread([asmPath, metaPath, outBase, cfg]() {
+        const std::string asmUtf = WideToUtf8(asmPath);
+        const std::string game = dump_util::GameNameFromAssemblyPath(asmUtf);
+        const std::string dest = dump_util::MakeStampedDumpDir(WideToUtf8(outBase), game);
+        g.lastDump = Utf8ToWide(dest);
+
+        AppendLog(L"[*] game     : " + Utf8ToWide(game));
         AppendLog(L"[*] assembly : " + asmPath);
         AppendLog(L"[*] metadata : " + metaPath);
-        AppendLog(L"[*] output   : " + outPath);
+        AppendLog(L"[*] output   : " + Utf8ToWide(dest));
         AppendLog(std::wstring(L"[*] unity/system images: ") +
                   (cfg.include_unity_engine ? L"included" : L"excluded"));
+        MaybeWarnArch();
+
+        if (cfg.emit_diff) {
+            dump_util::SeedPreviousIndex(WideToUtf8(outBase), game, dest,
+                                         [](const std::string& m) { AppendLogUtf8(m); });
+        }
 
         const bool ok = GameDumper::DumpFromFiles(
-            WideToUtf8(asmPath), WideToUtf8(metaPath), WideToUtf8(outPath), cfg,
-            [](const std::string& msg) { AppendLogUtf8(msg); });
+            asmUtf, WideToUtf8(metaPath), dest, cfg,
+            [](const std::string& msg) { AppendLogUtf8(msg); },
+            true);
 
-        if (ok) AppendLog(L"[+] done");
+        if (ok) AppendLog(L"[+] done — Open to view " + Utf8ToWide(dest));
         else AppendLog(L"[!] dump failed");
 
         g.dumping = false;
@@ -914,6 +1068,7 @@ void OfferUpdateDialog() {
 
 constexpr int kFocusFixed[] = {
     ID_BTN_BROWSE_ASM, ID_BTN_BROWSE_META, ID_BTN_DUMP, ID_BTN_UPDATE, ID_BTN_SET_OUT, ID_BTN_OPEN_OUT,
+    ID_BTN_COPY_LOG, ID_BTN_CLEAR_LOG,
 };
 constexpr int kFocusCount = (int)(sizeof(kFocusFixed) / sizeof(kFocusFixed[0])) + kOptCount;
 
@@ -935,6 +1090,8 @@ const RECT* RectForId(int id) {
     case ID_BTN_UPDATE: return &g.rcUpdate;
     case ID_BTN_SET_OUT: return &g.rcSetOut;
     case ID_BTN_OPEN_OUT: return &g.rcOpenOut;
+    case ID_BTN_COPY_LOG: return &g.rcCopyLog;
+    case ID_BTN_CLEAR_LOG: return &g.rcClearLog;
     }
     for (int i = 0; i < kOptCount; ++i) if (kOpts[i].id == id) return &g.rcOpt[i];
     return nullptr;
@@ -972,11 +1129,18 @@ void Activate(HWND hwnd, int id) {
     case ID_OUT_PATH:
         if (!locked) PickOutputFolder();
         break;
+    case ID_BTN_COPY_LOG:
+        CopyLogToClipboard();
+        break;
+    case ID_BTN_CLEAR_LOG:
+        ClearLog();
+        break;
     case ID_BTN_OPEN_OUT: {
-        if (g.output.empty()) g.output = DesktopGameDumpW();
+        std::wstring open = !g.lastDump.empty() ? g.lastDump
+                           : (g.output.empty() ? DesktopGameDumpW() : g.output);
         std::error_code ec;
-        fs::create_directories(g.output, ec);
-        ShellExecuteW(hwnd, L"open", g.output.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        fs::create_directories(open, ec);
+        ShellExecuteW(hwnd, L"open", open.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         break;
     }
     case ID_BTN_BROWSE_ASM:
@@ -997,6 +1161,7 @@ void Activate(HWND hwnd, int id) {
                 *flag = true;
                 AppendLog(L"[!] keep at least one output format enabled");
             }
+            SaveSettings();
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         break;
@@ -1027,9 +1192,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         DragAcceptFiles(hwnd, TRUE);
         g.output = DesktopGameDumpW();
+        LoadSettings();
         AppendLog(L"Drop GameAssembly.dll and global-metadata.dat, then Start dump.");
-        AppendLog(L"Use Set folder to pick the output. Chips choose what gets written.");
+        AppendLog(L"Use Set folder to pick the output. Each dump gets a dated game subfolder.");
         AppendLog(L"Default output: " + g.output);
+        if (!g.assembly.empty()) {
+            AppendLog(L"[*] restored assembly: " + g.assembly);
+            MaybeWarnArch();
+        }
+        if (!g.metadata.empty()) AppendLog(L"[*] restored metadata: " + g.metadata);
         StartUpdateCheck(true);
         return 0;
     }
@@ -1099,7 +1270,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
     }
     case WM_GETDLGCODE:
-        return DLGC_WANTALLKEYS;    case WM_DROPFILES: {
+        return DLGC_WANTALLKEYS;
+    case WM_DROPFILES: {
         HDROP drop = (HDROP)wParam;
         POINT pt{};
         DragQueryPoint(drop, &pt);
@@ -1125,6 +1297,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         OfferUpdateDialog();
         return 0;
     case WM_DESTROY:
+        SaveSettings();
         g.alive = false;
         g.hwnd = nullptr;
         g.logEdit = nullptr;

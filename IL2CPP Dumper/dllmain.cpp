@@ -3,9 +3,12 @@
 #include <shlobj.h>
 #include <string>
 #include <cstdio>
+#include <cstdlib>
 #include "dumper.h"
 #include "rrid.hpp"
 #include "experimental/module_discovery.h"
+#include "../shared/dump_util.h"
+#include "../IL2CPP Dumper Exe/version.h"
 
 static HMODULE g_module = nullptr;
 static bool g_console_open = false;
@@ -57,11 +60,15 @@ static DWORD WINAPI DumpThread(LPVOID) {
         }
     }
 
-    char desktop[MAX_PATH] = {};
-    HRESULT hr = SHGetFolderPathA(nullptr, CSIDL_DESKTOP, nullptr, SHGFP_TYPE_CURRENT, desktop);
-    std::string dir = SUCCEEDED(hr)
-        ? std::string(desktop) + "\\GameDump"
-        : "C:\\GameDump";
+    const char* envDir = std::getenv("IL2CPP_DUMP_DIR");
+    const std::string base = (envDir && envDir[0])
+        ? std::string(envDir)
+        : dump_util::DesktopGameDumpDir();
+    const std::string game = dump_util::GameNameFromCurrentProcess();
+    const std::string dir = dump_util::MakeStampedDumpDir(base, game);
+    printf("[*] game: %s\n", game.c_str());
+    printf("[*] output: %s\n", dir.c_str());
+    fflush(stdout);
 
     const bool ok = GameDumper::DumpAll(dir);
     if (ok) printf("[+] dump complete\n");
@@ -81,7 +88,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         freopen_s(&fp, "CONOUT$", "w", stdout);
         freopen_s(&fp, "CONOUT$", "w", stderr);
         freopen_s(&fp, "CONIN$", "r", stdin);
-        SetConsoleTitleA("IL2CPP Dumper");
+        SetConsoleTitleA("IL2CPP Dumper v" DUMPER_VERSION);
 
         HANDLE h = CreateThread(nullptr, 0, DumpThread, nullptr, 0, nullptr);
         if (h) CloseHandle(h);

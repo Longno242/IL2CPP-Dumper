@@ -153,6 +153,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="dumper.h" />
+    <ClInclude Include="..\shared\dump_util.h" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="rrid.hpp" />
     <ClInclude Include="experimental\renamed_exports.h" />

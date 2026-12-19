@@ -1,5 +1,6 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "dumper.h"
+#include "../shared/dump_util.h"
 
 #include <windows.h>
 
@@ -977,6 +978,11 @@ bool GameDumper::DumpAll(const std::string& output_dir,
         else std::cout << msg << std::endl;
     };
 
+    const std::string game = dump_util::GameNameFromCurrentProcess();
+    const auto t0 = std::chrono::steady_clock::now();
+    log(std::string("[*] game: ") + game + "  dumper v" + DUMPER_VERSION +
+        " runtime DLL (" + dump_util::DumperArchLabel() + ")");
+
     bool ready = false;
     std::string last_error;
     for (int attempt = 0; attempt < 120; ++attempt) {
@@ -998,6 +1004,7 @@ bool GameDumper::DumpAll(const std::string& output_dir,
         log("[!] GameAssembly loaded: " + std::string(GetModuleHandleA("GameAssembly.dll") ? "yes" : "no"));
         log("[!] UserAssembly loaded: " + std::string(GetModuleHandleA("UserAssembly.dll") ? "yes" : "no"));
         log("[!] UnityPlayer loaded: " + std::string(GetModuleHandleA("UnityPlayer.dll") ? "yes" : "no"));
+        dump_util::LogDumpFailureHelp(log, game, "runtime DLL", last_error, true, true);
         return false;
     }
     log("[+] rrid ready (module: " + rrid::get_module_name() +
@@ -1011,6 +1018,8 @@ bool GameDumper::DumpAll(const std::string& output_dir,
     auto images = rrid::get_images();
     if (images.empty()) {
         log("[!] no IL2CPP images — inject later (after main menu) or check module detection");
+        dump_util::LogDumpFailureHelp(log, game, "runtime DLL",
+                                      "no IL2CPP images after init", true, true);
         return false;
     }
     log("[*] " + std::to_string(images.size()) + " images");
@@ -1105,6 +1114,8 @@ bool GameDumper::DumpAll(const std::string& output_dir,
 
     WriteReadme(readme_path);
 
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
     log("[+] wrote " + dir.string());
     log("    GameDump.hpp  (C++)");
     log("    GameDump.cs   (C#)");
@@ -1114,5 +1125,11 @@ bool GameDumper::DumpAll(const std::string& output_dir,
     log("    Index.json    (search index)");
     log("    images/       (per-assembly C#)");
     log("    README.txt");
+    log("[+] dump summary");
+    log("    game    : " + game);
+    log("    images  : " + std::to_string(images.size()));
+    log("    index   : " + std::to_string(index.entries.size()) + " entries");
+    log("    output  : " + dir.string());
+    log("    time    : " + std::to_string(ms) + " ms");
     return true;
 }

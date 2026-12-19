@@ -11,7 +11,8 @@ public:
                               const std::string& metadata_path,
                               const std::string& output_dir,
                               const DumpConfig& cfg = DumpConfig{},
-                              std::function<void(const std::string&)> logCallback = nullptr);
+                              std::function<void(const std::string&)> logCallback = nullptr,
+                              bool open_issue_page = false);
 
     static bool EmitAll(const DumpRoot& root,
                         const std::string& output_dir,

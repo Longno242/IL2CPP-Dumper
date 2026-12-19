@@ -25,7 +25,7 @@ Dump Unity IL2CPP metadata into readable C++, C#, Rust, Python, and JSON — eit
 - Static fields as `_StaticOffset`, instance fields as `_Offset`, methods as `_RVA`
 - Parent types, interfaces, generics, nested types, enums
 - Runtime: auto-detect `GameAssembly` / `UserAssembly`, init retries, renamed-export recovery
-- Static GUI: drag-drop, output toggles (incl. native method **Bodies**), folder picker, GitHub self-update
+- Static GUI: drag-drop, output toggles (incl. native method **Bodies**), folder picker, console Copy/Clear, remembers last session, GitHub self-update
 - x64 and x86 builds (inject matching arch for the runtime DLL)
 - C++20 · no third-party runtime deps
 
@@ -53,7 +53,7 @@ If metadata on disk is encrypted, use the runtime DLL instead.
 1. Download [`dumper-*-runtime-dll.zip`](https://github.com/Longno242/IL2CPP-Dumper/releases/latest)
 2. Launch the game and wait until IL2CPP is up (usually main menu)
 3. Load `dumper-x64.dll` or `dumper-x86.dll` (match the process arch)
-4. Watch the **IL2CPP Dumper** console — output goes to `Desktop\GameDump\`
+4. Watch the **IL2CPP Dumper** console — output goes to `Desktop\GameDump\<Game>-<timestamp>\` (or `IL2CPP_DUMP_DIR`)
 
 ---
 
@@ -71,6 +71,8 @@ If metadata on disk is encrypted, use the runtime DLL instead.
 | `Strings.json` | Optional string scan |
 | `scripts/` | IDA / Ghidra / Binary Ninja helpers |
 | `README.txt` | Folder guide |
+
+Each dump is written to `Desktop\GameDump\<GameName>-YYYY-MM-DD-HHmm\` (or under the folder you set) so titles do not overwrite each other.
 
 ```cpp
 namespace GameDump {
@@ -146,7 +148,9 @@ IL2CPP-Dumper/
 | No dump / waits forever | Inject after IL2CPP init (main menu). Retries ~60s. |
 | `rrid::init failed` | Read the console reason; check listed module candidates. |
 | Renamed / stripped exports | Experimental scan should log `table-scan` or `renamed-export mode`. |
-| Static dump fails | Metadata may be encrypted or tables reordered — use runtime, or repair metadata first. |
+| Static dump fails / “encrypted” / bad magic | Metadata on disk is packed — inject the **runtime DLL**. |
+| Runtime DLL also fails | The console names the **game** and a GitHub issue URL — please report it (Unity version + error). |
+| Wrong arch | Static EXE can dump x86 or x64 GameAssembly. Inject `dumper-x86.dll` or `dumper-x64.dll` to match the process. |
 | Odd generated names | Build-time obfuscation can’t be undone; suffixes avoid collisions. |
 
 ---

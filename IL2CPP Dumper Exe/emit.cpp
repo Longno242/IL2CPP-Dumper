@@ -3,6 +3,7 @@
 #include "dump_model.h"
 #include "dump_flags.h"
 #include "static/static_collector.h"
+#include "../shared/dump_util.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -1094,19 +1095,39 @@ bool GameDumper::DumpFromFiles(const std::string& assembly_path,
                                const std::string& metadata_path,
                                const std::string& output_dir,
                                const DumpConfig& cfg,
-                               std::function<void(const std::string&)> logCallback) {
+                               std::function<void(const std::string&)> logCallback,
+                               bool open_issue_page) {
     auto log = [&](const std::string& msg) {
         if (logCallback) logCallback(msg);
         else std::cout << msg << std::endl;
     };
 
+    const std::string game = dump_util::GameNameFromAssemblyPath(assembly_path);
+    const auto t0 = std::chrono::steady_clock::now();
+
     DumpRoot root;
     std::string err;
     if (!static_dump::Collect(assembly_path, metadata_path, cfg, root, err, log)) {
         log("[!] static dump failed: " + err);
+        dump_util::LogDumpFailureHelp(log, game, "static EXE", err, false, open_issue_page);
         return false;
     }
-    return EmitAll(root, output_dir, cfg, logCallback);
+    const bool ok = EmitAll(root, output_dir, cfg, logCallback);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    if (ok) {
+        const auto& fp = root.fingerprint;
+        log("[+] dump summary");
+        log("    game     : " + game);
+        log("    metadata : " + (fp.unity_hint.empty() ? std::string("unknown") : fp.unity_hint));
+        log("    images   : " + std::to_string(fp.filtered_image_count) +
+            " kept / " + std::to_string(fp.image_count) + " total");
+        log("    classes  : " + std::to_string(fp.class_count));
+        log("    methods  : " + std::to_string(fp.method_count));
+        log("    output   : " + output_dir);
+        log("    time     : " + std::to_string(ms) + " ms");
+    }
+    return ok;
 }
 
 bool GameDumper::EmitAll(const DumpRoot& root,

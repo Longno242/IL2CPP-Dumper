@@ -105,6 +105,22 @@ struct StringLiteral {
     int32_t dataIndex = 0;
 };
 
+// Per-table compact index widths (metadata v38+).
+struct MetadataIndexLayout {
+    int typeIndex = 4;
+    int typeDef = 4;
+    int genericContainer = 4;
+    int parameter = 4;
+    int field = 4;
+    int method = 4;
+    int eventIndex = 4;
+    int property = 4;
+    int nested = 4;
+    int interfaces = 4;
+    int defaultValueData = 4;
+    int genericParameter = 4;
+};
+
 class Metadata {
 public:
     BinaryStream stream;
@@ -136,9 +152,26 @@ public:
     std::vector<std::string> GetGenericParamNames(int32_t genericContainerIndex) const;
 
 private:
+    MetadataIndexLayout ix_{};
+
     void DetectAndLoad();
     void ReadHeaderClassic();
     void ReadHeaderV38();
+    void SetupIndexLayoutV38(const SectionMeta& typeDefinitionsSec,
+                             const SectionMeta& methodsSec,
+                             const SectionMeta& fieldsSec,
+                             const SectionMeta& parametersSec,
+                             const SectionMeta& genericContainersSec,
+                             const SectionMeta& genericParamsSec,
+                             const SectionMeta& interfaceOffsetsSec,
+                             const SectionMeta& nestedSec,
+                             const SectionMeta& eventsSec,
+                             const SectionMeta& propertiesSec,
+                             const SectionMeta& defaultDataSec);
+    static int32_t ReadMetadataIndex(BinaryStream& s, int width);
+    static std::vector<int32_t> ReadMetadataIndexArray(BinaryStream& s,
+                                                       const SectionMeta& sec,
+                                                       int defaultWidth);
     void LoadTablesClassic(uint32_t imagesOff, int32_t imagesSize,
                            uint32_t typesOff, int32_t typesSize,
                            uint32_t methodsOff, int32_t methodsSize,
@@ -153,8 +186,6 @@ private:
     MethodDef ReadMethodDef();
     FieldDef ReadFieldDef();
     ParamDef ReadParamDef();
-    int32_t ReadIndex(int width);
-    int indexWidthFromCount(int count) const;
 };
 
 } // namespace static_dump
